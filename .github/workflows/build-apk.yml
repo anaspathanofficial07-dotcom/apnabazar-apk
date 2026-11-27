@@ -78,28 +78,19 @@ jobs:
           python3 - << 'PYEOF'
           import os
           from PIL import Image, ImageDraw
-
           bg = "${{ matrix.app.bg }}"
-          sizes = {
-              "mipmap-mdpi": 48,
-              "mipmap-hdpi": 72,
-              "mipmap-xhdpi": 96,
-              "mipmap-xxhdpi": 144,
-              "mipmap-xxxhdpi": 192
-          }
-
+          sizes = {"mipmap-mdpi":48,"mipmap-hdpi":72,"mipmap-xhdpi":96,"mipmap-xxhdpi":144,"mipmap-xxxhdpi":192}
           if os.path.exists("icon.png"):
               base = Image.open("icon.png").convert("RGBA")
           else:
               base = Image.new("RGBA", (512, 512), bg)
               draw = ImageDraw.Draw(base)
-              draw.rounded_rectangle([76, 76, 436, 436], radius=90, fill="#FFFFFF")
-              draw.rounded_rectangle([116, 116, 396, 396], radius=65, fill=bg)
-              draw.polygon([(170, 210), (342, 210), (318, 330), (194, 330)], fill="#FFFFFF")
-              draw.line([(210, 210), (256, 145), (302, 210)], fill="#F97316", width=18)
-              draw.ellipse([212, 345, 244, 377], fill="#F97316")
-              draw.ellipse([268, 345, 300, 377], fill="#F97316")
-
+              draw.rounded_rectangle([76,76,436,436], radius=90, fill="#FFFFFF")
+              draw.rounded_rectangle([116,116,396,396], radius=65, fill=bg)
+              draw.polygon([(170,210),(342,210),(318,330),(194,330)], fill="#FFFFFF")
+              draw.line([(210,210),(256,145),(302,210)], fill="#F97316", width=18)
+              draw.ellipse([212,345,244,377], fill="#F97316")
+              draw.ellipse([268,345,300,377], fill="#F97316")
           res_dir = "android/app/src/main/res"
           for folder, sz in sizes.items():
               p = os.path.join(res_dir, folder)
@@ -110,7 +101,7 @@ jobs:
               resized.save(os.path.join(p, "ic_launcher_foreground.png"))
           PYEOF
 
-      - name: Add GPS, Camera & Notification Permissions
+      - name: Add Permissions & Auto Notification Popup on Launch
         run: |
           sed -i '/<application/i \
           <uses-permission android:name="android.permission.INTERNET" />\
@@ -119,6 +110,31 @@ jobs:
           <uses-permission android:name="android.permission.CAMERA" />\
           <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\
           <uses-permission android:name="android.permission.VIBRATE" />' android/app/src/main/AndroidManifest.xml
+
+          MAIN_ACT=$(find android/app/src/main/java -name "MainActivity.java" | head -n 1)
+          PKG=$(grep "^package " "$MAIN_ACT")
+          cat <<JAVAEOF > "$MAIN_ACT"
+          $PKG
+          import android.Manifest;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                          ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.POST_NOTIFICATIONS}, 101);
+                      }
+                  }
+              }
+          }
+          JAVAEOF
 
       - name: Build Debug APK
         run: |
