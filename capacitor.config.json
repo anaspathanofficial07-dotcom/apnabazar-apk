@@ -1,0 +1,12 @@
+{
+  "appId": "com.apnabazar.baghpat",
+  "appName": "ApnaBazar",
+  "webDir": "www",
+  "server": {
+    "url": "https://apnabazar-web-mu.vercel.app/",
+    "cleartext": true
+  },
+  "android": {
+    "allowMixedContent": true
+  }
+}
