@@ -1,4 +1,4 @@
-name: Build All 3 ApnaBazar APKs
+name: Build All 4 ApnaBazar APKs
 
 on:
   push:
@@ -17,19 +17,21 @@ jobs:
             appName: ApnaBazar
             url: https://apnabazar-web-mu.vercel.app/
             bg: "#059669"
-            label: AB
           - key: Vendor
             appId: com.apnabazar.vendor
             appName: ApnaBazar Vendor
             url: https://apnabazar-web-mu.vercel.app/vendor.html
             bg: "#047857"
-            label: V
           - key: Delivery
             appId: com.apnabazar.delivery
             appName: ApnaBazar Delivery
             url: https://apnabazar-web-mu.vercel.app/delivery.html
             bg: "#EA580C"
-            label: D
+          - key: Admin
+            appId: com.apnabazar.admin
+            appName: ApnaBazar Admin
+            url: https://apnabazar-web-mu.vercel.app/admin.html
+            bg: "#0F172A"
 
     steps:
       - name: Checkout code
@@ -91,7 +93,6 @@ jobs:
           else:
               base = Image.new("RGBA", (512, 512), bg)
               draw = ImageDraw.Draw(base)
-              # White rounded badge & orange accent
               draw.rounded_rectangle([76, 76, 436, 436], radius=90, fill="#FFFFFF")
               draw.rounded_rectangle([116, 116, 396, 396], radius=65, fill=bg)
               draw.polygon([(170, 210), (342, 210), (318, 330), (194, 330)], fill="#FFFFFF")
@@ -109,13 +110,15 @@ jobs:
               resized.save(os.path.join(p, "ic_launcher_foreground.png"))
           PYEOF
 
-      - name: Add GPS & Camera Permissions
+      - name: Add GPS, Camera & Notification Permissions
         run: |
           sed -i '/<application/i \
           <uses-permission android:name="android.permission.INTERNET" />\
           <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\
           <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />\
-          <uses-permission android:name="android.permission.CAMERA" />' android/app/src/main/AndroidManifest.xml
+          <uses-permission android:name="android.permission.CAMERA" />\
+          <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\
+          <uses-permission android:name="android.permission.VIBRATE" />' android/app/src/main/AndroidManifest.xml
 
       - name: Build Debug APK
         run: |
