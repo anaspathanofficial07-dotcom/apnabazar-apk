@@ -125,8 +125,9 @@ jobs:
           pip install pillow -q
           python3 - << 'PYEOF'
           import os, shutil
-          from PIL import Image, ImageDraw
+          from PIL import Image, ImageDraw, ImageFont
 
+          key = "${{ matrix.app.key }}"
           slug = "${{ matrix.app.slug }}"
           bg = "${{ matrix.app.bg }}"
           sizes = {
@@ -141,7 +142,7 @@ jobs:
               f"icons/icon-{slug}.png",
               f"apnabazar-web-main/icons/icon-{slug}.png",
               f"icon-{slug}.png",
-              "icon.png",
+              "icons/icon.png",
           ]
           icon_path = next((p for p in candidates if os.path.exists(p)), None)
 
@@ -149,21 +150,37 @@ jobs:
               raw = Image.open(icon_path).convert("RGBA")
               solid_bg = Image.new("RGBA", raw.size, bg)
               base = Image.alpha_composite(solid_bg, raw).convert("RGB")
-              print(f"Using icon file: {icon_path}")
+              print(f"Using repo icon file: {icon_path}")
           else:
               base_rgba = Image.new("RGBA", (512, 512), bg)
-              draw = ImageDraw.Draw(base_rgba)
-              draw.rounded_rectangle([76, 76, 436, 436], radius=90, fill="#FFFFFF")
-              draw.rounded_rectangle([116, 116, 396, 396], radius=65, fill=bg)
-              draw.polygon([(170, 210), (342, 210), (318, 330), (194, 330)], fill="#FFFFFF")
-              draw.line([(210, 210), (256, 145), (302, 210)], fill="#F97316", width=18)
-              draw.ellipse([212, 345, 244, 377], fill="#F97316")
-              draw.ellipse([268, 345, 300, 377], fill="#F97316")
+              d = ImageDraw.Draw(base_rgba)
+              if slug == "customer":
+                  d.polygon([(145, 195), (367, 195), (392, 415), (120, 415)], fill="#FFFFFF")
+                  d.arc([195, 115, 317, 255], start=180, end=360, fill="#FFFFFF", width=22)
+                  d.rectangle([180, 245, 244, 305], fill="#059669")
+                  d.rectangle([268, 245, 332, 305], fill="#F59E0B")
+                  d.rectangle([180, 325, 244, 385], fill="#F59E0B")
+                  d.rectangle([268, 325, 332, 385], fill="#059669")
+              elif slug == "vendor":
+                  d.rounded_rectangle([120, 220, 392, 415], radius=24, fill="#FFFFFF")
+                  d.polygon([(105, 225), (407, 225), (375, 145), (137, 145)], fill="#F59E0B")
+                  d.line([(195, 315), (242, 362), (325, 272)], fill="#047857", width=24)
+              elif slug == "delivery":
+                  d.ellipse([130, 325, 210, 405], outline="#FFFFFF", width=18)
+                  d.ellipse([305, 325, 385, 405], outline="#FFFFFF", width=18)
+                  d.rounded_rectangle([125, 215, 235, 305], radius=16, fill="#F97316")
+                  d.polygon([(235, 250), (365, 250), (365, 215), (435, 270), (365, 325), (365, 290), (235, 290)], fill="#FFFFFF")
+              else:
+                  d.polygon([(256, 95), (395, 150), (375, 320), (256, 425), (137, 320), (117, 150)], outline="#34D399", fill="#1E293B", width=12)
+                  try:
+                      fnt = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 115)
+                  except Exception:
+                      fnt = ImageFont.load_default()
+                  d.text((168, 195), "AB", fill="#34D399", font=fnt)
               base = base_rgba.convert("RGB")
-              print("Fallback icon generated")
+              print(f"Generated custom icon for {key} ({slug})")
 
           res_dir = "android/app/src/main/res"
-
           for entry in os.listdir(res_dir):
               if entry.startswith("mipmap-anydpi"):
                   shutil.rmtree(os.path.join(res_dir, entry), ignore_errors=True)
