@@ -82,83 +82,6 @@ jobs:
             cp google-services.json android/app/google-services.json
           fi
 
-      - name: Apply Custom ApnaBazar Icon (${{ matrix.app.key }})
-        run: |
-          pip install pillow -q
-          python3 - << 'PYEOF'
-          import os, glob
-          from PIL import Image, ImageDraw
-
-          slug = "${{ matrix.app.slug }}"
-          bg = "${{ matrix.app.bg }}"
-          sizes = {
-              "mipmap-mdpi": 48,
-              "mipmap-hdpi": 72,
-              "mipmap-xhdpi": 96,
-              "mipmap-xxhdpi": 144,
-              "mipmap-xxxhdpi": 192,
-          }
-
-          candidates = [
-              f"icons/icon-{slug}.png",
-              f"apnabazar-web-main/icons/icon-{slug}.png",
-              f"icon-{slug}.png",
-              "icon.png",
-          ]
-          icon_path = next((p for p in candidates if os.path.exists(p)), None)
-
-          if icon_path:
-              raw = Image.open(icon_path).convert("RGBA")
-              # Convert transparent corners into solid brand background so launcher icon never shows black edges
-              solid_bg = Image.new("RGBA", raw.size, bg)
-              base = Image.alpha_composite(solid_bg, raw).convert("RGB")
-              print(f"Using icon file: {icon_path}")
-          else:
-              base_rgba = Image.new("RGBA", (512, 512), bg)
-              draw = ImageDraw.Draw(base_rgba)
-              draw.rounded_rectangle([76, 76, 436, 436], radius=90, fill="#FFFFFF")
-              draw.rounded_rectangle([116, 116, 396, 396], radius=65, fill=bg)
-              draw.polygon([(170, 210), (342, 210), (318, 330), (194, 330)], fill="#FFFFFF")
-              draw.line([(210, 210), (256, 145), (302, 210)], fill="#F97316", width=18)
-              draw.ellipse([212, 345, 244, 377], fill="#F97316")
-              draw.ellipse([268, 345, 300, 377], fill="#F97316")
-              base = base_rgba.convert("RGB")
-              print("Fallback icon generated")
-
-          res_dir = "android/app/src/main/res"
-          for folder, sz in sizes.items():
-              p = os.path.join(res_dir, folder)
-              os.makedirs(p, exist_ok=True)
-              resized = base.resize((sz, sz), Image.LANCZOS)
-              resized.save(os.path.join(p, "ic_launcher.png"))
-              resized.save(os.path.join(p, "ic_launcher_round.png"))
-
-              # Safe-zone scaled foreground for adaptive launchers (keeps artwork inside center 72%)
-              fg_canvas = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
-              fg_sz = max(1, int(round(sz * 0.72)))
-              fg_icon = resized.resize((fg_sz, fg_sz), Image.LANCZOS)
-              off = (sz - fg_sz) // 2
-              fg_canvas.paste(fg_icon, (off, off))
-              fg_canvas.save(os.path.join(p, "ic_launcher_foreground.png"))
-
-          # Ensure background color resource exists for adaptive icon XML
-          values_dir = os.path.join(res_dir, "values")
-          os.makedirs(values_dir, exist_ok=True)
-          colors_xml = os.path.join(values_dir, "ic_launcher_background_color.xml")
-          with open(colors_xml, "w", encoding="utf-8") as f:
-              f.write(f'<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ab_icon_bg">{bg}</color>\n</resources>\n')
-
-          for xml_path in glob.glob(os.path.join(res_dir, "mipmap-anydpi*/*.xml")):
-              with open(xml_path, "w", encoding="utf-8") as f:
-                  f.write(
-                      '<?xml version="1.0" encoding="utf-8"?>\n'
-                      '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
-                      '    <background android:drawable="@color/ab_icon_bg"/>\n'
-                      '    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n'
-                      '</adaptive-icon>\n'
-                  )
-          PYEOF
-
       - name: Add Permissions & Auto Notification Popup on Launch
         run: |
           sed -i '/<application/i \
@@ -196,6 +119,63 @@ jobs:
 
       - name: Sync Capacitor Android
         run: npx cap sync android
+
+      - name: Apply Custom ApnaBazar Icon (${{ matrix.app.key }})
+        run: |
+          pip install pillow -q
+          python3 - << 'PYEOF'
+          import os, shutil
+          from PIL import Image, ImageDraw
+
+          slug = "${{ matrix.app.slug }}"
+          bg = "${{ matrix.app.bg }}"
+          sizes = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
+          }
+
+          candidates = [
+              f"icons/icon-{slug}.png",
+              f"apnabazar-web-main/icons/icon-{slug}.png",
+              f"icon-{slug}.png",
+              "icon.png",
+          ]
+          icon_path = next((p for p in candidates if os.path.exists(p)), None)
+
+          if icon_path:
+              raw = Image.open(icon_path).convert("RGBA")
+              solid_bg = Image.new("RGBA", raw.size, bg)
+              base = Image.alpha_composite(solid_bg, raw).convert("RGB")
+              print(f"Using icon file: {icon_path}")
+          else:
+              base_rgba = Image.new("RGBA", (512, 512), bg)
+              draw = ImageDraw.Draw(base_rgba)
+              draw.rounded_rectangle([76, 76, 436, 436], radius=90, fill="#FFFFFF")
+              draw.rounded_rectangle([116, 116, 396, 396], radius=65, fill=bg)
+              draw.polygon([(170, 210), (342, 210), (318, 330), (194, 330)], fill="#FFFFFF")
+              draw.line([(210, 210), (256, 145), (302, 210)], fill="#F97316", width=18)
+              draw.ellipse([212, 345, 244, 377], fill="#F97316")
+              draw.ellipse([268, 345, 300, 377], fill="#F97316")
+              base = base_rgba.convert("RGB")
+              print("Fallback icon generated")
+
+          res_dir = "android/app/src/main/res"
+
+          for entry in os.listdir(res_dir):
+              if entry.startswith("mipmap-anydpi"):
+                  shutil.rmtree(os.path.join(res_dir, entry), ignore_errors=True)
+
+          for folder, sz in sizes.items():
+              p = os.path.join(res_dir, folder)
+              os.makedirs(p, exist_ok=True)
+              resized = base.resize((sz, sz), Image.LANCZOS)
+              resized.save(os.path.join(p, "ic_launcher.png"))
+              resized.save(os.path.join(p, "ic_launcher_round.png"))
+              resized.save(os.path.join(p, "ic_launcher_foreground.png"))
+          PYEOF
 
       - name: Build Debug APK
         run: |
