@@ -1,19 +1,121 @@
+name: Build All 4 ApnaBazar APKs
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app:
+          - key: Customer
+            slug: customer
+            appId: com.apnabazar.baghpat
+            appName: ApnaBazar
+            url: https://apnabazar-web-mu.vercel.app/
+            bg: "#059669"
+          - key: Vendor
+            slug: vendor
+            appId: com.apnabazar.vendor
+            appName: ApnaBazar Vendor
+            url: https://apnabazar-web-mu.vercel.app/vendor.html
+            bg: "#047857"
+          - key: Delivery
+            slug: delivery
+            appId: com.apnabazar.delivery
+            appName: ApnaBazar Delivery
+            url: https://apnabazar-web-mu.vercel.app/delivery.html
+            bg: "#EA580C"
+          - key: Admin
+            slug: admin
+            appId: com.apnabazar.admin
+            appName: ApnaBazar Admin
+            url: https://apnabazar-web-mu.vercel.app/admin.html
+            bg: "#0F172A"
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Configure App (${{ matrix.app.key }})
+        run: |
+          cat <<EOF > capacitor.config.json
+          {
+            "appId": "${{ matrix.app.appId }}",
+            "appName": "${{ matrix.app.appName }}",
+            "webDir": "www",
+            "server": {
+              "url": "${{ matrix.app.url }}",
+              "cleartext": true
+            },
+            "android": {
+              "allowMixedContent": true
+            }
+          }
+          EOF
+
+      - name: Install Dependencies & Add Android
+        run: |
+          mkdir -p www
+          echo "<h1>${{ matrix.app.appName }}</h1>" > www/index.html
+          npm install
+          npx cap add android
+
+      - name: Copy Firebase google-services.json
+        run: |
+          if [ -f "google-services.json" ]; then
+            cp google-services.json android/app/google-services.json
+          fi
+
       - name: Add Permissions & Native Mic / Notification Support
         run: |
-          sed -i '/<application/i \
-          <uses-permission android:name="android.permission.INTERNET" />\
-          <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\
-          <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />\
-          <uses-permission android:name="android.permission.CAMERA" />\
-          <uses-permission android:name="android.permission.RECORD_AUDIO" />\
-          <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\
-          <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\
-          <uses-permission android:name="android.permission.VIBRATE" />\
-          <queries>\
-            <intent>\
-              <action android:name="android.speech.action.RECOGNIZE_SPEECH" />\
-            </intent>\
-          </queries>' android/app/src/main/AndroidManifest.xml
+          python3 - << 'PYEOF'
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              xml = f.read()
+
+          perms = [
+              "android.permission.INTERNET",
+              "android.permission.ACCESS_FINE_LOCATION",
+              "android.permission.ACCESS_COARSE_LOCATION",
+              "android.permission.CAMERA",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.MODIFY_AUDIO_SETTINGS",
+              "android.permission.POST_NOTIFICATIONS",
+              "android.permission.VIBRATE",
+          ]
+          inject = ""
+          for p in perms:
+              if p not in xml:
+                  inject += f'    <uses-permission android:name="{p}" />\n'
+          if "android.speech.action.RECOGNIZE_SPEECH" not in xml:
+              inject += (
+                  "    <queries>\n"
+                  "        <intent>\n"
+                  '            <action android:name="android.speech.action.RECOGNIZE_SPEECH" />\n'
+                  "        </intent>\n"
+                  "    </queries>\n"
+              )
+          if inject:
+              xml = xml.replace("<application", inject + "    <application", 1)
+              with open(manifest_path, "w", encoding="utf-8") as f:
+                  f.write(xml)
+          PYEOF
 
           MAIN_ACT=$(find android/app/src/main/java -name "MainActivity.java" | head -n 1)
           PKG=$(grep "^package " "$MAIN_ACT")
@@ -69,7 +171,7 @@
                           Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
                           intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
                           intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, (lang != null && !lang.isEmpty()) ? lang : "hi-IN");
-                          intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "ApnaBazar: Product ka naam bolein...");
+                          intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "ApnaBazar Voice Search...");
                           startActivityForResult(intent, REQ_VOICE_INTENT);
                       } catch (Exception e) {
                           evalJs("window.__onApnaVoiceErr && window.__onApnaVoiceErr('unsupported')");
@@ -129,3 +231,92 @@
               }
           }
           JAVAEOF
+
+      - name: Sync Capacitor Android
+        run: npx cap sync android
+
+      - name: Apply Custom ApnaBazar Icon (${{ matrix.app.key }})
+        run: |
+          pip install pillow -q
+          python3 - << 'PYEOF'
+          import os, shutil
+          from PIL import Image, ImageDraw, ImageFont
+
+          key = "${{ matrix.app.key }}"
+          slug = "${{ matrix.app.slug }}"
+          bg = "${{ matrix.app.bg }}"
+          sizes = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
+          }
+
+          candidates = [
+              f"icons/icon-{slug}.png",
+              f"apnabazar-web-main/icons/icon-{slug}.png",
+              f"icon-{slug}.png",
+              "icons/icon.png",
+          ]
+          icon_path = next((p for p in candidates if os.path.exists(p)), None)
+
+          if icon_path:
+              raw = Image.open(icon_path).convert("RGBA")
+              solid_bg = Image.new("RGBA", raw.size, bg)
+              base = Image.alpha_composite(solid_bg, raw).convert("RGB")
+              print(f"Using repo icon file: {icon_path}")
+          else:
+              base_rgba = Image.new("RGBA", (512, 512), bg)
+              d = ImageDraw.Draw(base_rgba)
+              if slug == "customer":
+                  d.polygon([(145, 195), (367, 195), (392, 415), (120, 415)], fill="#FFFFFF")
+                  d.arc([195, 115, 317, 255], start=180, end=360, fill="#FFFFFF", width=22)
+                  d.rectangle([180, 245, 244, 305], fill="#059669")
+                  d.rectangle([268, 245, 332, 305], fill="#F59E0B")
+                  d.rectangle([180, 325, 244, 385], fill="#F59E0B")
+                  d.rectangle([268, 325, 332, 385], fill="#059669")
+              elif slug == "vendor":
+                  d.rounded_rectangle([120, 220, 392, 415], radius=24, fill="#FFFFFF")
+                  d.polygon([(105, 225), (407, 225), (375, 145), (137, 145)], fill="#F59E0B")
+                  d.line([(195, 315), (242, 362), (325, 272)], fill="#047857", width=24)
+              elif slug == "delivery":
+                  d.ellipse([130, 325, 210, 405], outline="#FFFFFF", width=18)
+                  d.ellipse([305, 325, 385, 405], outline="#FFFFFF", width=18)
+                  d.rounded_rectangle([125, 215, 235, 305], radius=16, fill="#F97316")
+                  d.polygon([(235, 250), (365, 250), (365, 215), (435, 270), (365, 325), (365, 290), (235, 290)], fill="#FFFFFF")
+              else:
+                  d.polygon([(256, 95), (395, 150), (375, 320), (256, 425), (137, 320), (117, 150)], outline="#34D399", fill="#1E293B", width=12)
+                  try:
+                      fnt = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 115)
+                  except Exception:
+                      fnt = ImageFont.load_default()
+                  d.text((168, 195), "AB", fill="#34D399", font=fnt)
+              base = base_rgba.convert("RGB")
+              print(f"Generated custom icon for {key} ({slug})")
+
+          res_dir = "android/app/src/main/res"
+          for entry in os.listdir(res_dir):
+              if entry.startswith("mipmap-anydpi"):
+                  shutil.rmtree(os.path.join(res_dir, entry), ignore_errors=True)
+
+          for folder, sz in sizes.items():
+              p = os.path.join(res_dir, folder)
+              os.makedirs(p, exist_ok=True)
+              resized = base.resize((sz, sz), Image.LANCZOS)
+              resized.save(os.path.join(p, "ic_launcher.png"))
+              resized.save(os.path.join(p, "ic_launcher_round.png"))
+              resized.save(os.path.join(p, "ic_launcher_foreground.png"))
+          PYEOF
+
+      - name: Build Debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ApnaBazar-${{ matrix.app.key }}-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
