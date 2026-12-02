@@ -411,6 +411,16 @@ jobs:
                   return null;
               }
 
+              public static String jsonKV(String k, String v) {
+                  try {
+                      JSONObject o = new JSONObject();
+                      o.put(k, v == null ? "" : v);
+                      return o.toString();
+                  } catch (Exception e) {
+                      return "{}";
+                  }
+              }
+
               private static String readStream(HttpURLConnection conn) throws Exception {
                   StringBuilder sb = new StringBuilder();
                   try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
@@ -1450,11 +1460,11 @@ jobs:
                           ApnaCallConfig.savePendingAction(appCtx, nextAction, fId, fKind);
                       } else if ("vendor_kyc".equals(fKind) && ("approve".equals(fAction) || "reject".equals(fAction))) {
                           String st = "approve".equals(fAction) ? "approved" : "blocked";
-                          boolean ok = ApnaCallConfig.sendApiAction(appCtx, "POST", "/admin/vendors/" + fId + "/status", "{"status":"" + st + ""}", false);
+                          boolean ok = ApnaCallConfig.sendApiAction(appCtx, "POST", "/admin/vendors/" + fId + "/status", ApnaCallConfig.jsonKV("status", st), false);
                           if (!ok) ApnaCallConfig.savePendingAction(appCtx, fAction, fId, fKind);
                       } else if ("rider_kyc".equals(fKind) && ("approve".equals(fAction) || "reject".equals(fAction))) {
                           String st = "approve".equals(fAction) ? "verified" : "rejected";
-                          boolean ok = ApnaCallConfig.sendApiAction(appCtx, "POST", "/admin/delivery/" + fId + "/kyc", "{"kyc_status":"" + st + ""}", false);
+                          boolean ok = ApnaCallConfig.sendApiAction(appCtx, "POST", "/admin/delivery/" + fId + "/kyc", ApnaCallConfig.jsonKV("kyc_status", st), false);
                           if (!ok) ApnaCallConfig.savePendingAction(appCtx, fAction, fId, fKind);
                       } else {
                           ApnaCallConfig.savePendingAction(appCtx, fAction, fId, fKind);
@@ -1975,7 +1985,7 @@ jobs:
               }}
 
               @Override
-              protected void onNewIntent(Intent intent) {{
+              public void onNewIntent(Intent intent) {{
                   super.onNewIntent(intent);
                   setIntent(intent);
                   forwardCallIntent(intent);
