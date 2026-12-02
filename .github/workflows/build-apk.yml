@@ -93,9 +93,7 @@ jobs:
           slug = os.environ["APP_SLUG"].strip().lower()
           app_name = os.environ["APP_NAME"].strip()
           is_call_app = slug in ("vendor", "delivery", "admin")
-          cap_msg_files = glob.glob("node_modules/@capacitor/push-notifications/android/src/main/java/**/MessagingService.java", recursive=True)
-          has_cap_fcm = len(cap_msg_files) > 0
-          print(f"Configuring {app_name} (slug={slug}, 24x7={is_call_app}, cap_fcm={has_cap_fcm})")
+          print(f"Configuring {app_name} (slug={slug}, 24x7={is_call_app})")
 
           # 1. Update AndroidManifest.xml
           manifest_path = "android/app/src/main/AndroidManifest.xml"
@@ -135,13 +133,6 @@ jobs:
 
           if is_call_app and "com.apnabazar.callalerts.IncomingCallActivity" not in xml:
               fcm_xml = ""
-              if has_cap_fcm:
-                  fcm_xml = '''
-                  <service android:name="com.apnabazar.callalerts.ApnaFirebaseMessagingService" android:exported="false">
-                      <intent-filter android:priority="100">
-                          <action android:name="com.google.firebase.MESSAGING_EVENT" />
-                      </intent-filter>
-                  </service>'''
               app_components = f'''
                   <activity android:name="com.apnabazar.callalerts.PermissionGateActivity" android:exported="false" android:launchMode="singleTop" android:theme="@android:style/Theme.NoTitleBar" />
                   <activity android:name="com.apnabazar.callalerts.IncomingCallActivity" android:exported="false" android:excludeFromRecents="true" android:launchMode="singleTop" android:showWhenLocked="true" android:turnScreenOn="true" android:theme="@android:style/Theme.NoTitleBar.Fullscreen" />
@@ -767,7 +758,6 @@ jobs:
           import android.os.PowerManager;
           import android.os.VibrationEffect;
           import android.os.Vibrator;
-          import android.os.VibratorManager;
           import androidx.core.app.NotificationCompat;
 
           public class IncomingCallService extends Service {
@@ -954,14 +944,10 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
+              @SuppressWarnings("deprecation")
               private void startContinuousVibration() {
                   try {
-                      if (Build.VERSION.SDK_INT >= 31) {
-                          VibratorManager vm = (VibratorManager) getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
-                          vibrator = vm != null ? vm.getDefaultVibrator() : null;
-                      } else {
-                          vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
-                      }
+                      vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
                       if (vibrator != null && vibrator.hasVibrator()) {
                           long[] pattern = new long[]{0, 650, 250, 650, 250};
                           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1461,7 +1447,7 @@ jobs:
                       .setContentText(label)
                       .setPriority(NotificationCompat.PRIORITY_MIN)
                       .setOngoing(true)
-                      .setSilent(true)
+                      .setDefaults(0)
                       .setContentIntent(pi)
                       .build();
 
@@ -1691,32 +1677,6 @@ jobs:
                       i.putExtra(PermissionGateActivity.EXTRA_FORCE_SHOW, true);
                       activity.startActivity(i);
                   });
-              }
-          }'''
-              if has_cap_fcm:
-                  java_files['ApnaFirebaseMessagingService.java'] = r'''package com.apnabazar.callalerts;
-
-          import androidx.annotation.NonNull;
-          import com.capacitorjs.plugins.pushnotifications.MessagingService;
-          import com.google.firebase.messaging.RemoteMessage;
-          import java.util.Map;
-
-          public class ApnaFirebaseMessagingService extends MessagingService {
-              @Override
-              public void onMessageReceived(@NonNull RemoteMessage remoteMessage) {
-                  super.onMessageReceived(remoteMessage);
-                  Map<String, String> data = remoteMessage.getData();
-                  if (data == null || data.isEmpty()) return;
-                  String callType = data.get("call_alert");
-                  String kind = data.get("kind");
-                  if (!"1".equals(callType) && !"true".equalsIgnoreCase(callType) && kind == null) return;
-
-                  String id = data.containsKey("order_id") ? data.get("order_id") : data.get("id");
-                  String key = (kind != null ? kind : "fcm") + "_" + (id != null ? id : String.valueOf(System.currentTimeMillis()));
-                  String title = data.containsKey("title") ? data.get("title") : "New ApnaBazar Alert";
-                  String subtitle = data.containsKey("subtitle") ? data.get("subtitle") : "INCOMING ALERT";
-                  String details = data.containsKey("details") ? data.get("details") : data.get("body");
-                  IncomingCallService.startCall(getApplicationContext(), key, id != null ? id : "", kind != null ? kind : "order", title, subtitle, details != null ? details : "", false);
               }
           }'''
               for fname, code in java_files.items():
