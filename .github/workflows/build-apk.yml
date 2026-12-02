@@ -342,6 +342,75 @@ jobs:
                   }
               }
 
+              public static void saveShopLoc(Context ctx, double lat, double lng, String name) {
+                  if (Math.abs(lat) > 1 && Math.abs(lng) > 1) {
+                      prefs(ctx).edit()
+                          .putString("shop_lat", String.valueOf(lat))
+                          .putString("shop_lng", String.valueOf(lng))
+                          .putString("shop_name", name == null ? "Your Shop" : name)
+                          .apply();
+                  }
+              }
+
+              public static double getShopLat(Context ctx) {
+                  try { return Double.parseDouble(prefs(ctx).getString("shop_lat", "0")); } catch (Exception e) { return 0; }
+              }
+
+              public static double getShopLng(Context ctx) {
+                  try { return Double.parseDouble(prefs(ctx).getString("shop_lng", "0")); } catch (Exception e) { return 0; }
+              }
+
+              public static String getShopName(Context ctx) {
+                  return prefs(ctx).getString("shop_name", "Your Shop");
+              }
+
+              public static JSONObject fetchJsonObject(Context ctx, String path, boolean retried) {
+                  HttpURLConnection conn = null;
+                  try {
+                      conn = (HttpURLConnection) new URL(getApi(ctx) + path).openConnection();
+                      conn.setRequestMethod("GET");
+                      conn.setConnectTimeout(10000);
+                      conn.setReadTimeout(10000);
+                      conn.setRequestProperty("Authorization", "Bearer " + getToken(ctx));
+                      conn.setRequestProperty("Content-Type", "application/json");
+                      int code = conn.getResponseCode();
+                      if (code == 401 && !retried) {
+                          conn.disconnect();
+                          if (refreshAccessToken(ctx)) return fetchJsonObject(ctx, path, true);
+                          return null;
+                      }
+                      if (code >= 200 && code < 300) {
+                          return new JSONObject(readStream(conn));
+                      }
+                  } catch (Exception ignored) {
+                  } finally {
+                      if (conn != null) conn.disconnect();
+                  }
+                  return null;
+              }
+
+              public static JSONArray fetchSupabaseArray(Context ctx, String query) {
+                  String sb = getSb(ctx), key = getSbKey(ctx);
+                  if (sb.isEmpty() || key.isEmpty()) return null;
+                  HttpURLConnection conn = null;
+                  try {
+                      conn = (HttpURLConnection) new URL(sb + "/rest/v1/" + query).openConnection();
+                      conn.setRequestMethod("GET");
+                      conn.setConnectTimeout(10000);
+                      conn.setReadTimeout(10000);
+                      conn.setRequestProperty("apikey", key);
+                      conn.setRequestProperty("Authorization", "Bearer " + (getToken(ctx).isEmpty() ? key : getToken(ctx)));
+                      conn.setRequestProperty("Content-Type", "application/json");
+                      if (conn.getResponseCode() >= 200 && conn.getResponseCode() < 300) {
+                          return new JSONArray(readStream(conn));
+                      }
+                  } catch (Exception ignored) {
+                  } finally {
+                      if (conn != null) conn.disconnect();
+                  }
+                  return null;
+              }
+
               private static String readStream(HttpURLConnection conn) throws Exception {
                   StringBuilder sb = new StringBuilder();
                   try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
@@ -776,6 +845,11 @@ jobs:
               private PowerManager.WakeLock wakeLock;
 
               public static void startCall(Context ctx, String key, String id, String kind, String title, String subtitle, String details, boolean isTest) {
+                  startCall(ctx, key, id, kind, title, subtitle, details, isTest, 0.0, 0.0, 0.0, 0.0, "", "");
+              }
+
+              public static void startCall(Context ctx, String key, String id, String kind, String title, String subtitle, String details, boolean isTest,
+                                           double shopLat, double shopLng, double custLat, double custLng, String shopLabel, String custAddr) {
                   if (isRinging && key != null && key.equals(activeKey)) return;
                   Intent i = new Intent(ctx.getApplicationContext(), IncomingCallService.class);
                   i.setAction(ACTION_START);
@@ -786,6 +860,12 @@ jobs:
                   i.putExtra("subtitle", subtitle == null ? "INCOMING ALERT" : subtitle);
                   i.putExtra("details", details == null ? "" : details);
                   i.putExtra("isTest", isTest);
+                  i.putExtra("shopLat", shopLat);
+                  i.putExtra("shopLng", shopLng);
+                  i.putExtra("custLat", custLat);
+                  i.putExtra("custLng", custLng);
+                  i.putExtra("shopLabel", shopLabel == null ? "" : shopLabel);
+                  i.putExtra("custAddr", custAddr == null ? "" : custAddr);
                   try {
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                           ctx.getApplicationContext().startForegroundService(i);
@@ -858,6 +938,12 @@ jobs:
                   fullScreenIntent.putExtra("subtitle", subtitle);
                   fullScreenIntent.putExtra("details", details);
                   fullScreenIntent.putExtra("isTest", isTest);
+                  fullScreenIntent.putExtra("shopLat", intent != null ? intent.getDoubleExtra("shopLat", 0.0) : 0.0);
+                  fullScreenIntent.putExtra("shopLng", intent != null ? intent.getDoubleExtra("shopLng", 0.0) : 0.0);
+                  fullScreenIntent.putExtra("custLat", intent != null ? intent.getDoubleExtra("custLat", 0.0) : 0.0);
+                  fullScreenIntent.putExtra("custLng", intent != null ? intent.getDoubleExtra("custLng", 0.0) : 0.0);
+                  fullScreenIntent.putExtra("shopLabel", intent != null && intent.getStringExtra("shopLabel") != null ? intent.getStringExtra("shopLabel") : "");
+                  fullScreenIntent.putExtra("custAddr", intent != null && intent.getStringExtra("custAddr") != null ? intent.getStringExtra("custAddr") : "");
 
                   int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
                   PendingIntent fullScreenPI = PendingIntent.getActivity(this, 9942, fullScreenIntent, piFlags);
@@ -1021,8 +1107,12 @@ jobs:
           import android.view.MotionEvent;
           import android.view.View;
           import android.view.WindowManager;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.widget.FrameLayout;
           import android.widget.LinearLayout;
           import android.widget.TextView;
+          import org.json.JSONObject;
           import java.util.concurrent.Executors;
 
           public class IncomingCallActivity extends Activity {
@@ -1031,6 +1121,7 @@ jobs:
               private long startMs = 0;
               private final Handler handler = new Handler(Looper.getMainLooper());
               private TextView timerView, muteBtn;
+              private WebView mapWebView;
 
               private final Runnable tickRunnable = new Runnable() {
                   @Override
@@ -1063,9 +1154,16 @@ jobs:
                   String title = it.getStringExtra("title") != null ? it.getStringExtra("title") : "New Order Alert";
                   String subtitle = it.getStringExtra("subtitle") != null ? it.getStringExtra("subtitle") : "INCOMING ALERT";
                   String details = it.getStringExtra("details") != null ? it.getStringExtra("details") : "ApnaBazar Baghpat";
+                  double shopLat = it.getDoubleExtra("shopLat", 0.0);
+                  double shopLng = it.getDoubleExtra("shopLng", 0.0);
+                  double custLat = it.getDoubleExtra("custLat", 0.0);
+                  double custLng = it.getDoubleExtra("custLng", 0.0);
+                  String shopLabel = it.getStringExtra("shopLabel") != null ? it.getStringExtra("shopLabel") : "";
+                  String custAddr = it.getStringExtra("custAddr") != null ? it.getStringExtra("custAddr") : "";
 
                   boolean isKyc = "vendor_kyc".equals(kind) || "rider_kyc".equals(kind);
                   boolean isRto = "rto".equals(kind);
+                  boolean showMap = "order".equals(kind) || "delivery".equals(kind);
 
                   int[] bgColors = isKyc
                       ? new int[]{Color.parseColor("#4F46E5"), Color.parseColor("#1E1B4B"), Color.parseColor("#020617")}
@@ -1076,9 +1174,10 @@ jobs:
                   LinearLayout root = new LinearLayout(this);
                   root.setOrientation(LinearLayout.VERTICAL);
                   root.setGravity(Gravity.CENTER_HORIZONTAL);
-                  root.setPadding(dp(20), dp(42), dp(20), dp(26));
+                  root.setPadding(dp(18), dp(36), dp(18), dp(22));
                   root.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, bgColors));
 
+                  // Top Bar
                   LinearLayout topBar = new LinearLayout(this);
                   topBar.setOrientation(LinearLayout.HORIZONTAL);
                   topBar.setGravity(Gravity.CENTER_VERTICAL);
@@ -1105,57 +1204,128 @@ jobs:
                   topBar.addView(muteBtn);
                   root.addView(topBar);
 
+                  // Center Area
                   LinearLayout center = new LinearLayout(this);
                   center.setOrientation(LinearLayout.VERTICAL);
                   center.setGravity(Gravity.CENTER);
                   center.setLayoutParams(new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-                  TextView avatar = new TextView(this);
                   String emoji = "vendor_kyc".equals(kind) ? "🏪" : "rider_kyc".equals(kind) ? "🪪" : "delivery".equals(kind) ? "🛵" : isRto ? "⚠️" : "🏪";
-                  avatar.setText(emoji);
-                  avatar.setTextSize(TypedValue.COMPLEX_UNIT_SP, 44);
-                  avatar.setGravity(Gravity.CENTER);
-                  GradientDrawable avBg = new GradientDrawable();
-                  avBg.setShape(GradientDrawable.OVAL);
-                  avBg.setColor(Color.argb(50, 255, 255, 255));
-                  avBg.setStroke(dp(3), Color.argb(170, 255, 255, 255));
-                  avatar.setBackground(avBg);
-                  avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(110), dp(110)));
-                  center.addView(avatar);
 
-                  ObjectAnimator pulse = ObjectAnimator.ofPropertyValuesHolder(
-                      avatar,
-                      PropertyValuesHolder.ofFloat("scaleX", 1f, 1.12f, 1f),
-                      PropertyValuesHolder.ofFloat("scaleY", 1f, 1.12f, 1f)
-                  );
-                  pulse.setDuration(1100);
-                  pulse.setRepeatCount(ValueAnimator.INFINITE);
-                  pulse.start();
+                  if (showMap) {
+                      LinearLayout hdrRow = new LinearLayout(this);
+                      hdrRow.setOrientation(LinearLayout.HORIZONTAL);
+                      hdrRow.setGravity(Gravity.CENTER_VERTICAL);
+                      LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                      hLp.topMargin = dp(8);
+                      hdrRow.setLayoutParams(hLp);
 
-                  TextView titleTv = new TextView(this);
-                  titleTv.setText(title);
-                  titleTv.setTextColor(Color.WHITE);
-                  titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 25);
-                  titleTv.setTypeface(null, Typeface.BOLD);
-                  titleTv.setGravity(Gravity.CENTER);
-                  LinearLayout.LayoutParams ttLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-                  ttLp.topMargin = dp(18);
-                  titleTv.setLayoutParams(ttLp);
-                  center.addView(titleTv);
+                      TextView avatar = new TextView(this);
+                      avatar.setText(emoji);
+                      avatar.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+                      avatar.setGravity(Gravity.CENTER);
+                      GradientDrawable avBg = new GradientDrawable();
+                      avBg.setShape(GradientDrawable.OVAL);
+                      avBg.setColor(Color.argb(55, 255, 255, 255));
+                      avBg.setStroke(dp(2), Color.argb(175, 255, 255, 255));
+                      avatar.setBackground(avBg);
+                      avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(58), dp(58)));
+                      hdrRow.addView(avatar);
+
+                      ObjectAnimator pulse = ObjectAnimator.ofPropertyValuesHolder(
+                          avatar,
+                          PropertyValuesHolder.ofFloat("scaleX", 1f, 1.1f, 1f),
+                          PropertyValuesHolder.ofFloat("scaleY", 1f, 1.1f, 1f)
+                      );
+                      pulse.setDuration(1100);
+                      pulse.setRepeatCount(ValueAnimator.INFINITE);
+                      pulse.start();
+
+                      TextView titleTv = new TextView(this);
+                      titleTv.setText(title);
+                      titleTv.setTextColor(Color.WHITE);
+                      titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21);
+                      titleTv.setTypeface(null, Typeface.BOLD);
+                      LinearLayout.LayoutParams ttLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                      ttLp.setMarginStart(dp(12));
+                      titleTv.setLayoutParams(ttLp);
+                      hdrRow.addView(titleTv);
+                      center.addView(hdrRow);
+
+                      // Live Embedded Map Box
+                      FrameLayout mapFrame = new FrameLayout(this);
+                      GradientDrawable mapBorder = new GradientDrawable();
+                      mapBorder.setCornerRadius(dp(16));
+                      mapBorder.setColor(Color.parseColor("#0F172A"));
+                      mapBorder.setStroke(dp(2), Color.argb(85, 255, 255, 255));
+                      mapFrame.setBackground(mapBorder);
+                      mapFrame.setPadding(dp(2), dp(2), dp(2), dp(2));
+                      LinearLayout.LayoutParams mfLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(170));
+                      mfLp.topMargin = dp(10);
+                      mapFrame.setLayoutParams(mfLp);
+
+                      mapWebView = new WebView(this);
+                      mapWebView.setBackgroundColor(Color.parseColor("#0F172A"));
+                      WebSettings ws = mapWebView.getSettings();
+                      ws.setJavaScriptEnabled(true);
+                      ws.setDomStorageEnabled(true);
+                      mapWebView.setLayoutParams(new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+                      mapWebView.loadDataWithBaseURL(
+                          "https://apnabazar-web-mu.vercel.app/",
+                          buildPopupMapHtml(shopLat, shopLng, custLat, custLng, shopLabel, custAddr),
+                          "text/html",
+                          "UTF-8",
+                          null
+                      );
+                      mapFrame.addView(mapWebView);
+                      center.addView(mapFrame);
+                  } else {
+                      TextView avatar = new TextView(this);
+                      avatar.setText(emoji);
+                      avatar.setTextSize(TypedValue.COMPLEX_UNIT_SP, 44);
+                      avatar.setGravity(Gravity.CENTER);
+                      GradientDrawable avBg = new GradientDrawable();
+                      avBg.setShape(GradientDrawable.OVAL);
+                      avBg.setColor(Color.argb(50, 255, 255, 255));
+                      avBg.setStroke(dp(3), Color.argb(170, 255, 255, 255));
+                      avatar.setBackground(avBg);
+                      avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(110), dp(110)));
+                      center.addView(avatar);
+
+                      ObjectAnimator pulse = ObjectAnimator.ofPropertyValuesHolder(
+                          avatar,
+                          PropertyValuesHolder.ofFloat("scaleX", 1f, 1.12f, 1f),
+                          PropertyValuesHolder.ofFloat("scaleY", 1f, 1.12f, 1f)
+                      );
+                      pulse.setDuration(1100);
+                      pulse.setRepeatCount(ValueAnimator.INFINITE);
+                      pulse.start();
+
+                      TextView titleTv = new TextView(this);
+                      titleTv.setText(title);
+                      titleTv.setTextColor(Color.WHITE);
+                      titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
+                      titleTv.setTypeface(null, Typeface.BOLD);
+                      titleTv.setGravity(Gravity.CENTER);
+                      LinearLayout.LayoutParams ttLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                      ttLp.topMargin = dp(16);
+                      titleTv.setLayoutParams(ttLp);
+                      center.addView(titleTv);
+                  }
 
                   TextView detailsTv = new TextView(this);
                   detailsTv.setText(details);
                   detailsTv.setTextColor(Color.parseColor("#E2E8F0"));
-                  detailsTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-                  detailsTv.setLineSpacing(dp(4), 1f);
-                  detailsTv.setPadding(dp(16), dp(14), dp(16), dp(14));
+                  detailsTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                  detailsTv.setLineSpacing(dp(3), 1f);
+                  detailsTv.setPadding(dp(14), dp(11), dp(14), dp(11));
                   GradientDrawable cardBg = new GradientDrawable();
-                  cardBg.setCornerRadius(dp(18));
-                  cardBg.setColor(Color.argb(130, 15, 23, 42));
+                  cardBg.setCornerRadius(dp(16));
+                  cardBg.setColor(Color.argb(135, 15, 23, 42));
                   cardBg.setStroke(dp(1), Color.argb(55, 255, 255, 255));
                   detailsTv.setBackground(cardBg);
                   LinearLayout.LayoutParams dtLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-                  dtLp.topMargin = dp(16);
+                  dtLp.topMargin = dp(10);
                   detailsTv.setLayoutParams(dtLp);
                   center.addView(detailsTv);
                   root.addView(center);
@@ -1181,6 +1351,31 @@ jobs:
                   handler.post(tickRunnable);
               }
 
+              private String buildPopupMapHtml(double sLat, double sLng, double cLat, double cLng, String shopLabel, String custAddr) {
+                  double dSLat = (Math.abs(sLat) > 1 && Math.abs(sLng) > 1) ? sLat : 28.9445;
+                  double dSLng = (Math.abs(sLat) > 1 && Math.abs(sLng) > 1) ? sLng : 77.2186;
+                  boolean hasCust = (Math.abs(cLat) > 1 && Math.abs(cLng) > 1);
+                  String sLbl = (shopLabel == null || shopLabel.isEmpty()) ? "Shop" : shopLabel;
+                  return "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1'>"
+                      + "<link rel='stylesheet' href='https://unpkg.com/leaflet@1.9.4/dist/leaflet.css'/>"
+                      + "<script src='https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'></script>"
+                      + "<style>html,body,#m{margin:0;padding:0;width:100%;height:100%;background:#0f172a;font-family:sans-serif}.leaflet-control-attribution{display:none!important}"
+                      + "#pill{position:fixed;left:8px;bottom:8px;z-index:999;background:rgba(15,23,42,.92);color:#6ee7b7;font-size:11px;font-weight:800;padding:4px 10px;border-radius:99px;border:1px solid rgba(255,255,255,.22)}</style></head><body>"
+                      + "<div id='m'></div><div id='pill'>📍 Loading map...</div><script>"
+                      + "const sp=[" + dSLat + "," + dSLng + "];"
+                      + "const hasC=" + (hasCust ? "true" : "false") + ";"
+                      + "const cp=" + (hasCust ? ("[" + cLat + "," + cLng + "]") : "null") + ";"
+                      + "const sLbl=" + JSONObject.quote(sLbl) + ";"
+                      + "const cAddr=" + JSONObject.quote(custAddr == null ? "" : custAddr) + ";"
+                      + "const map=L.map('m',{zoomControl:false,attributionControl:false}).setView(cp||sp,15);"
+                      + "L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19}).addTo(map);"
+                      + "function dist(a,b){const R=6371000,r=x=>x*Math.PI/180,A=Math.sin(r(b[0]-a[0])/2)**2+Math.cos(r(a[0]))*Math.cos(r(b[0]))*Math.sin(r(b[1]-a[1])/2)**2;return Math.round(R*2*Math.atan2(Math.sqrt(A),Math.sqrt(1-A)))}"
+                      + "function mk(p,bg,em,lbl){L.marker(p,{icon:L.divIcon({className:'',html:`<div style='display:flex;flex-direction:column;align-items:center'><div style='width:30px;height:30px;border-radius:50%;background:${bg};border:2.5px solid #fff;display:flex;align-items:center;justify-content:center;font-size:14px;box-shadow:0 3px 10px rgba(0,0,0,.45)'>${em}</div><span style='margin-top:2px;background:rgba(15,23,42,.92);color:#fff;font-size:9px;font-weight:800;padding:1px 6px;border-radius:99px;white-space:nowrap'>${lbl}</span></div>`,iconSize:[70,46],iconAnchor:[35,15]})}).addTo(map)}"
+                      + "function draw(c){mk(sp,'#059669','🏪',sLbl);if(c){mk(c,'#f97316','🏠','Customer');L.polyline([sp,c],{color:'#34d399',weight:4,dashArray:'7,6'}).addTo(map);const d=dist(sp,c);document.getElementById('pill').textContent='🏪→🏠 '+(d<1000?d+' m':(d/1000).toFixed(1)+' km');map.fitBounds(L.latLngBounds([sp,c]),{padding:[32,32],maxZoom:16})}else{document.getElementById('pill').textContent='🏪 '+sLbl;map.setView(sp,15)}}"
+                      + "if(hasC){draw(cp)}else{draw(null);if(cAddr){fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&q='+encodeURIComponent(cAddr+', Baghpat, Uttar Pradesh')).then(r=>r.json()).then(d=>{if(d&&d[0]&&Number(d[0].lat)&&Number(d[0].lon))draw([+d[0].lat,+d[0].lon])}).catch(()=>{})}}"
+                      + "</script></body></html>";
+              }
+
               private TextView makePill(String text, int bgColor, int txtColor) {
                   TextView tv = new TextView(this);
                   tv.setText(text);
@@ -1197,45 +1392,18 @@ jobs:
 
               private SlideBarView makeSlider(String label, String icon, int color, Runnable onComplete) {
                   SlideBarView s = new SlideBarView(this, label, icon, color, onComplete);
-                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(56));
-                  lp.topMargin = dp(9);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(54));
+                  lp.topMargin = dp(8);
                   s.setLayoutParams(lp);
                   return s;
               }
 
-              private void handleSlide(String action) {
-                  IncomingCallService.stopCall(this);
-                  if (!isTest && !callKey.isEmpty()) {
-                      ApnaCallConfig.markSkipped(this, callKey);
-                  }
-                  if ("skip".equals(action) || isTest) {
-                      finishAndRemoveTask();
-                      return;
-                  }
-
-                  final Context appCtx = getApplicationContext();
-                  final String fAction = action, fId = itemId, fKind = kind;
-                  Executors.newSingleThreadExecutor().execute(() -> {
-                      boolean handledNatively = false;
-                      if ("delivery".equals(fKind) && "accept".equals(fAction)) {
-                          handledNatively = ApnaCallConfig.sendApiAction(appCtx, "POST", "/delivery/" + fId + "/pickup", "{}", false);
-                      } else if ("vendor_kyc".equals(fKind) && ("approve".equals(fAction) || "reject".equals(fAction))) {
-                          String st = "approve".equals(fAction) ? "approved" : "blocked";
-                          handledNatively = ApnaCallConfig.sendApiAction(appCtx, "POST", "/admin/vendors/" + fId + "/status", "{\"status\":\"" + st + "\"}", false);
-                      } else if ("rider_kyc".equals(fKind) && ("approve".equals(fAction) || "reject".equals(fAction))) {
-                          String st = "approve".equals(fAction) ? "verified" : "rejected";
-                          handledNatively = ApnaCallConfig.sendApiAction(appCtx, "POST", "/admin/delivery/" + fId + "/kyc", "{\"kyc_status\":\"" + st + "\"}", false);
-                      }
-                      if (!handledNatively) {
-                          ApnaCallConfig.savePendingAction(appCtx, fAction, fId, fKind);
-                      }
-                  });
-
+              private void launchMainWithAction(String finalAction) {
                   Runnable launchMain = () -> {
                       Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
                       if (launch != null) {
                           launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-                          launch.putExtra("ab_call_action", action);
+                          launch.putExtra("ab_call_action", finalAction);
                           launch.putExtra("ab_call_id", itemId);
                           launch.putExtra("ab_call_kind", kind);
                           startActivity(launch);
@@ -1257,12 +1425,52 @@ jobs:
                   launchMain.run();
               }
 
+              private void handleSlide(String action) {
+                  IncomingCallService.stopCall(this);
+                  if (!isTest && !callKey.isEmpty()) {
+                      ApnaCallConfig.markSkipped(this, callKey);
+                  }
+                  if ("skip".equals(action) || isTest) {
+                      if (isTest && "delivery".equals(kind) && "accept".equals(action)) {
+                          ApnaCallConfig.savePendingAction(getApplicationContext(), "open_active", itemId, kind);
+                          launchMainWithAction("open_active");
+                          return;
+                      }
+                      finishAndRemoveTask();
+                      return;
+                  }
+
+                  final Context appCtx = getApplicationContext();
+                  final String fAction = action, fId = itemId, fKind = kind;
+                  Executors.newSingleThreadExecutor().execute(() -> {
+                      String nextAction = fAction;
+                      if ("delivery".equals(fKind) && "accept".equals(fAction)) {
+                          boolean ok = ApnaCallConfig.sendApiAction(appCtx, "POST", "/delivery/" + fId + "/pickup", "{}", false);
+                          nextAction = ok ? "open_active" : "accept";
+                          ApnaCallConfig.savePendingAction(appCtx, nextAction, fId, fKind);
+                      } else if ("vendor_kyc".equals(fKind) && ("approve".equals(fAction) || "reject".equals(fAction))) {
+                          String st = "approve".equals(fAction) ? "approved" : "blocked";
+                          boolean ok = ApnaCallConfig.sendApiAction(appCtx, "POST", "/admin/vendors/" + fId + "/status", "{"status":"" + st + ""}", false);
+                          if (!ok) ApnaCallConfig.savePendingAction(appCtx, fAction, fId, fKind);
+                      } else if ("rider_kyc".equals(fKind) && ("approve".equals(fAction) || "reject".equals(fAction))) {
+                          String st = "approve".equals(fAction) ? "verified" : "rejected";
+                          boolean ok = ApnaCallConfig.sendApiAction(appCtx, "POST", "/admin/delivery/" + fId + "/kyc", "{"kyc_status":"" + st + ""}", false);
+                          if (!ok) ApnaCallConfig.savePendingAction(appCtx, fAction, fId, fKind);
+                      } else {
+                          ApnaCallConfig.savePendingAction(appCtx, fAction, fId, fKind);
+                      }
+                      final String finalAct = nextAction;
+                      handler.post(() -> launchMainWithAction(finalAct));
+                  });
+              }
+
               @Override
               public void onBackPressed() {}
 
               @Override
               protected void onDestroy() {
                   handler.removeCallbacks(tickRunnable);
+                  try { if (mapWebView != null) { mapWebView.destroy(); mapWebView = null; } } catch (Exception ignored) {}
                   super.onDestroy();
               }
 
@@ -1487,7 +1695,32 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
+              private JSONArray cachedVendors = null;
+              private long cachedVendorsAt = 0;
+
+              private double[] lookupOrderCustCoords(String orderId, JSONObject o) {
+                  double lat = o.optDouble("customer_lat", 0.0), lng = o.optDouble("customer_lng", 0.0);
+                  if (Math.abs(lat) > 1 && Math.abs(lng) > 1) return new double[]{lat, lng};
+                  try {
+                      JSONArray rows = ApnaCallConfig.fetchSupabaseArray(this, "orders?id=eq." + orderId + "&select=customer_lat,customer_lng");
+                      if (rows != null && rows.length() > 0) {
+                          JSONObject r = rows.optJSONObject(0);
+                          if (r != null) {
+                              lat = r.optDouble("customer_lat", 0.0);
+                              lng = r.optDouble("customer_lng", 0.0);
+                          }
+                      }
+                  } catch (Exception ignored) {}
+                  return new double[]{lat, lng};
+              }
+
               private void pollVendor() {
+                  if (Math.abs(ApnaCallConfig.getShopLat(this)) < 1) {
+                      JSONObject me = ApnaCallConfig.fetchJsonObject(this, "/vendor/me", false);
+                      if (me != null) {
+                          ApnaCallConfig.saveShopLoc(this, me.optDouble("lat", 0.0), me.optDouble("lng", 0.0), me.optString("shop_name", "Your Shop"));
+                      }
+                  }
                   JSONArray arr = ApnaCallConfig.fetchJsonArray(this, "/vendor/orders", false);
                   if (arr == null) return;
                   for (int i = 0; i < arr.length(); i++) {
@@ -1497,11 +1730,13 @@ jobs:
                       if (id.isEmpty() || ApnaCallConfig.isSkipped(this, key)) continue;
                       String shortId = "AB-" + id.substring(0, Math.min(6, id.length())).toUpperCase();
                       String total = String.valueOf(Math.round(o.optDouble("total", 0)));
-                      String details = "Customer: " + o.optString("customer_name", "Customer")
-                          + "\nPhone: " + o.optString("customer_phone", "-")
-                          + "\nAddress: " + o.optString("address", "Baghpat")
-                          + "\nPayment: " + o.optString("payment_method", "COD").toUpperCase();
-                      IncomingCallService.startCall(this, key, id, "order", shortId + " · ₹" + total, "INCOMING SHOP ORDER", details, false);
+                      String addr = o.optString("address", "Baghpat");
+                      double[] cc = lookupOrderCustCoords(id, o);
+                      String details = "👤 " + o.optString("customer_name", "Customer") + " · 📞 " + o.optString("customer_phone", "-")
+                          + "\n📍 " + addr
+                          + "\n💵 " + o.optString("payment_method", "COD").toUpperCase();
+                      IncomingCallService.startCall(this, key, id, "order", shortId + " · ₹" + total, "INCOMING SHOP ORDER", details, false,
+                          ApnaCallConfig.getShopLat(this), ApnaCallConfig.getShopLng(this), cc[0], cc[1], ApnaCallConfig.getShopName(this), addr);
                       return;
                   }
               }
@@ -1514,13 +1749,34 @@ jobs:
                       if (o == null) continue;
                       String id = o.optString("id", ""), key = "do_" + id;
                       if (id.isEmpty() || ApnaCallConfig.isSkipped(this, key)) continue;
+                      if (cachedVendors == null || System.currentTimeMillis() - cachedVendorsAt > 300_000L) {
+                          JSONArray vs = ApnaCallConfig.fetchJsonArray(this, "/vendors", false);
+                          if (vs != null) { cachedVendors = vs; cachedVendorsAt = System.currentTimeMillis(); }
+                      }
+                      String vid = o.optString("vendor_id", "");
+                      String shopName = "Shop", shopAddr = "Baghpat";
+                      double sLat = 0.0, sLng = 0.0;
+                      if (cachedVendors != null && !vid.isEmpty()) {
+                          for (int j = 0; j < cachedVendors.length(); j++) {
+                              JSONObject v = cachedVendors.optJSONObject(j);
+                              if (v != null && vid.equals(v.optString("id", ""))) {
+                                  shopName = v.optString("shop_name", "Shop");
+                                  shopAddr = v.optString("address", "Baghpat");
+                                  sLat = v.optDouble("lat", 0.0);
+                                  sLng = v.optDouble("lng", 0.0);
+                                  break;
+                              }
+                          }
+                      }
+                      double[] cc = lookupOrderCustCoords(id, o);
                       String shortId = "AB-" + id.substring(0, Math.min(6, id.length())).toUpperCase();
                       int fee = o.optDouble("delivery_fee", 0) > 0 ? (int) Math.round(o.optDouble("delivery_fee", 30)) : 30;
-                      String details = "Order: " + shortId
-                          + "\nDelivery Pay: ₹" + fee
-                          + "\nOrder Total: ₹" + Math.round(o.optDouble("total", 0))
-                          + "\nDrop: " + o.optString("address", "Baghpat");
-                      IncomingCallService.startCall(this, key, id, "delivery", "₹" + fee + " Delivery Pay", "INCOMING DELIVERY", details, false);
+                      String addr = o.optString("address", "Baghpat");
+                      String details = "🏪 " + shopName + " (" + shopAddr + ")"
+                          + "\n🏠 Drop: " + addr
+                          + "\n📦 " + shortId + " · Order ₹" + Math.round(o.optDouble("total", 0));
+                      IncomingCallService.startCall(this, key, id, "delivery", "₹" + fee + " Delivery Pay", "INCOMING DELIVERY", details, false,
+                          sLat, sLng, cc[0], cc[1], shopName, addr);
                       return;
                   }
               }
@@ -1662,9 +1918,11 @@ jobs:
                   if ("admin".equals(r)) {
                       IncomingCallService.startCall(activity, "test_admin", "DEMO99", "rider_kyc", "Demo Rider · UP17 AB 0786", "NEW RIDER KYC ALERT", "Rider: Demo Partner\nPhone: 9876543210\nBike: UP17 AB 0786\nAadhaar Front + Back uploaded", true);
                   } else if ("delivery".equals(r)) {
-                      IncomingCallService.startCall(activity, "test_dlv", "DEMO99", "delivery", "₹45 Delivery Pay", "INCOMING DELIVERY", "Order: AB-DEMO99\nPickup: Demo Kirana, Baghpat\nDrop: SP Office Road, Baghpat\nCOD: ₹320", true);
+                      IncomingCallService.startCall(activity, "test_dlv", "DEMO99", "delivery", "₹45 Delivery Pay", "INCOMING DELIVERY", "🏪 Demo Kirana (Main Market, Baghpat)\n🏠 Drop: SP Office Road, Baghpat\n📦 AB-DEMO99 · COD ₹320", true,
+                          28.9445, 77.2186, 28.9516, 77.2262, "Demo Kirana", "SP Office Road, Baghpat");
                   } else {
-                      IncomingCallService.startCall(activity, "test_ven", "DEMO99", "order", "AB-DEMO99 · ₹249", "INCOMING SHOP ORDER", "Customer: Demo Customer\nPhone: 9876543210\nAddress: SP Office Road, Baghpat\n2x Fresh Milk · 1x Atta 5kg", true);
+                      IncomingCallService.startCall(activity, "test_ven", "DEMO99", "order", "AB-DEMO99 · ₹249", "INCOMING SHOP ORDER", "👤 Demo Customer · 📞 9876543210\n📍 SP Office Road, Baghpat\n💵 COD · 2x Fresh Milk, 1x Atta 5kg", true,
+                          28.9445, 77.2186, 28.9504, 77.2248, "Your Shop", "SP Office Road, Baghpat");
                   }
               }
 
