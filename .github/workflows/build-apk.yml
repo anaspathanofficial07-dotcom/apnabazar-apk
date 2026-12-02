@@ -82,9 +82,22 @@ jobs:
             cp google-services.json android/app/google-services.json
           fi
 
-      - name: Add Permissions & Native Mic / Notification Support
+      - name: Add Pre-Login 24/7 Permissions, Auto-Boot & Video-Call Slide Alerts
+        env:
+          APP_SLUG: ${{ matrix.app.slug }}
+          APP_NAME: ${{ matrix.app.appName }}
         run: |
           python3 - << 'PYEOF'
+          import os, glob
+
+          slug = os.environ["APP_SLUG"].strip().lower()
+          app_name = os.environ["APP_NAME"].strip()
+          is_call_app = slug in ("vendor", "delivery", "admin")
+          cap_msg_files = glob.glob("node_modules/@capacitor/push-notifications/android/src/main/java/**/MessagingService.java", recursive=True)
+          has_cap_fcm = len(cap_msg_files) > 0
+          print(f"Configuring {app_name} (slug={slug}, 24x7={is_call_app}, cap_fcm={has_cap_fcm})")
+
+          # 1. Update AndroidManifest.xml
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           with open(manifest_path, "r", encoding="utf-8") as f:
               xml = f.read()
@@ -99,28 +112,1679 @@ jobs:
               "android.permission.POST_NOTIFICATIONS",
               "android.permission.VIBRATE",
           ]
-          inject = ""
+          if is_call_app:
+              perms += [
+                  "android.permission.WAKE_LOCK",
+                  "android.permission.RECEIVE_BOOT_COMPLETED",
+                  "android.permission.USE_FULL_SCREEN_INTENT",
+                  "android.permission.FOREGROUND_SERVICE",
+                  "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+                  "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+                  "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+                  "android.permission.SYSTEM_ALERT_WINDOW",
+              ]
+
+          inject_top = ""
           for p in perms:
               if p not in xml:
-                  inject += f'    <uses-permission android:name="{p}" />\n'
+                  inject_top += f'    <uses-permission android:name="{p}" />\n'
           if "android.speech.action.RECOGNIZE_SPEECH" not in xml:
-              inject += (
-                  "    <queries>\n"
-                  "        <intent>\n"
-                  '            <action android:name="android.speech.action.RECOGNIZE_SPEECH" />\n'
-                  "        </intent>\n"
-                  "    </queries>\n"
-              )
-          if inject:
-              xml = xml.replace("<application", inject + "    <application", 1)
-              with open(manifest_path, "w", encoding="utf-8") as f:
-                  f.write(xml)
-          PYEOF
+              inject_top += '    <queries>\n        <intent>\n            <action android:name="android.speech.action.RECOGNIZE_SPEECH" />\n        </intent>\n    </queries>\n'
+          if inject_top:
+              xml = xml.replace("<application", inject_top + "    <application", 1)
 
-          MAIN_ACT=$(find android/app/src/main/java -name "MainActivity.java" | head -n 1)
-          PKG=$(grep "^package " "$MAIN_ACT")
-          cat <<JAVAEOF > "$MAIN_ACT"
-          $PKG
+          if is_call_app and "com.apnabazar.callalerts.IncomingCallActivity" not in xml:
+              fcm_xml = ""
+              if has_cap_fcm:
+                  fcm_xml = '''
+                  <service android:name="com.apnabazar.callalerts.ApnaFirebaseMessagingService" android:exported="false">
+                      <intent-filter android:priority="100">
+                          <action android:name="com.google.firebase.MESSAGING_EVENT" />
+                      </intent-filter>
+                  </service>'''
+              app_components = f'''
+                  <activity android:name="com.apnabazar.callalerts.PermissionGateActivity" android:exported="false" android:launchMode="singleTop" android:theme="@android:style/Theme.NoTitleBar" />
+                  <activity android:name="com.apnabazar.callalerts.IncomingCallActivity" android:exported="false" android:excludeFromRecents="true" android:launchMode="singleTop" android:showWhenLocked="true" android:turnScreenOn="true" android:theme="@android:style/Theme.NoTitleBar.Fullscreen" />
+                  <service android:name="com.apnabazar.callalerts.IncomingCallService" android:exported="false" android:foregroundServiceType="mediaPlayback" />
+                  <service android:name="com.apnabazar.callalerts.ApnaKeepAliveService" android:exported="false" android:foregroundServiceType="dataSync" />{fcm_xml}
+                  <receiver android:name="com.apnabazar.callalerts.BootReceiver" android:enabled="true" android:exported="true" android:directBootAware="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                          <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                          <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+                      </intent-filter>
+                  </receiver>
+                  <receiver android:name="com.apnabazar.callalerts.ServiceRestartReceiver" android:enabled="true" android:exported="false" />
+              '''
+              xml = xml.replace("</application>", app_components + "\n    </application>", 1)
+
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              f.write(xml)
+
+          # 2. Write 24/7 Native Call Alert Classes
+          if is_call_app:
+              call_dir = "android/app/src/main/java/com/apnabazar/callalerts"
+              os.makedirs(call_dir, exist_ok=True)
+              java_files = {}
+              java_files['ApnaCallConfig.java'] = r'''package com.apnabazar.callalerts;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import java.io.BufferedReader;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+          import java.util.HashSet;
+          import java.util.Set;
+
+          public class ApnaCallConfig {
+              private static final String PREF = "ab_native_24x7_cfg";
+
+              public static SharedPreferences prefs(Context ctx) {
+                  return ctx.getApplicationContext().getSharedPreferences(PREF, Context.MODE_PRIVATE);
+              }
+
+              public static void saveConfig(Context ctx, String apiBase, String sbUrl, String sbKey, String token, String refresh, String role) {
+                  prefs(ctx).edit()
+                      .putString("api", apiBase == null ? "" : apiBase.trim())
+                      .putString("sb", sbUrl == null ? "" : sbUrl.trim())
+                      .putString("key", sbKey == null ? "" : sbKey.trim())
+                      .putString("token", token == null ? "" : token.trim())
+                      .putString("refresh", refresh == null ? "" : refresh.trim())
+                      .putString("role", role == null ? "" : role.trim().toLowerCase())
+                      .apply();
+              }
+
+              public static void clearConfig(Context ctx) {
+                  prefs(ctx).edit()
+                      .remove("token")
+                      .remove("refresh")
+                      .remove("role")
+                      .remove("pending_action")
+                      .apply();
+              }
+
+              public static boolean isReady(Context ctx) {
+                  SharedPreferences p = prefs(ctx);
+                  return !p.getString("token", "").isEmpty()
+                      && !p.getString("role", "").isEmpty()
+                      && !p.getString("api", "").isEmpty();
+              }
+
+              public static String getApi(Context ctx) { return prefs(ctx).getString("api", "https://apnabazar-api-1v1f.onrender.com"); }
+              public static String getSb(Context ctx) { return prefs(ctx).getString("sb", ""); }
+              public static String getSbKey(Context ctx) { return prefs(ctx).getString("key", ""); }
+              public static String getToken(Context ctx) { return prefs(ctx).getString("token", ""); }
+              public static String getRefresh(Context ctx) { return prefs(ctx).getString("refresh", ""); }
+              public static String getRole(Context ctx) { return prefs(ctx).getString("role", ""); }
+
+              public static boolean isAutostartConfirmed(Context ctx) {
+                  return prefs(ctx).getBoolean("autostart_done", false);
+              }
+
+              public static void setAutostartConfirmed(Context ctx, boolean v) {
+                  prefs(ctx).edit().putBoolean("autostart_done", v).apply();
+              }
+
+              public static synchronized boolean isSkipped(Context ctx, String key) {
+                  if (key == null || key.isEmpty()) return false;
+                  Set<String> set = new HashSet<>(prefs(ctx).getStringSet("skipped", new HashSet<>()));
+                  return set.contains(key);
+              }
+
+              public static synchronized void markSkipped(Context ctx, String key) {
+                  if (key == null || key.isEmpty()) return;
+                  Set<String> set = new HashSet<>(prefs(ctx).getStringSet("skipped", new HashSet<>()));
+                  if (set.size() > 150) set.clear();
+                  set.add(key);
+                  prefs(ctx).edit().putStringSet("skipped", set).apply();
+              }
+
+              public static void savePendingAction(Context ctx, String action, String id, String kind) {
+                  try {
+                      JSONObject obj = new JSONObject();
+                      obj.put("action", action == null ? "" : action);
+                      obj.put("id", id == null ? "" : id);
+                      obj.put("kind", kind == null ? "" : kind);
+                      obj.put("ts", System.currentTimeMillis());
+                      prefs(ctx).edit().putString("pending_action", obj.toString()).apply();
+                  } catch (Exception ignored) {}
+              }
+
+              public static String consumePendingAction(Context ctx) {
+                  SharedPreferences p = prefs(ctx);
+                  String v = p.getString("pending_action", "");
+                  if (!v.isEmpty()) p.edit().remove("pending_action").apply();
+                  return v;
+              }
+
+              public static boolean refreshAccessToken(Context ctx) {
+                  String sb = getSb(ctx), key = getSbKey(ctx), rt = getRefresh(ctx);
+                  if (sb.isEmpty() || key.isEmpty() || rt.isEmpty()) return false;
+                  HttpURLConnection conn = null;
+                  try {
+                      conn = (HttpURLConnection) new URL(sb + "/auth/v1/token?grant_type=refresh_token").openConnection();
+                      conn.setRequestMethod("POST");
+                      conn.setConnectTimeout(10000);
+                      conn.setReadTimeout(10000);
+                      conn.setDoOutput(true);
+                      conn.setRequestProperty("apikey", key);
+                      conn.setRequestProperty("Content-Type", "application/json");
+                      JSONObject payload = new JSONObject();
+                      payload.put("refresh_token", rt);
+                      try (OutputStream os = conn.getOutputStream()) {
+                          os.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+                      }
+                      if (conn.getResponseCode() == 200) {
+                          JSONObject d = new JSONObject(readStream(conn));
+                          String newTk = d.optString("access_token", "");
+                          String newRt = d.optString("refresh_token", rt);
+                          if (!newTk.isEmpty()) {
+                              prefs(ctx).edit().putString("token", newTk).putString("refresh", newRt).apply();
+                              return true;
+                          }
+                      }
+                  } catch (Exception ignored) {
+                  } finally {
+                      if (conn != null) conn.disconnect();
+                  }
+                  return false;
+              }
+
+              public static JSONArray fetchJsonArray(Context ctx, String path, boolean retried) {
+                  HttpURLConnection conn = null;
+                  try {
+                      conn = (HttpURLConnection) new URL(getApi(ctx) + path).openConnection();
+                      conn.setRequestMethod("GET");
+                      conn.setConnectTimeout(12000);
+                      conn.setReadTimeout(12000);
+                      conn.setRequestProperty("Authorization", "Bearer " + getToken(ctx));
+                      conn.setRequestProperty("Content-Type", "application/json");
+                      int code = conn.getResponseCode();
+                      if (code == 401 && !retried) {
+                          conn.disconnect();
+                          if (refreshAccessToken(ctx)) return fetchJsonArray(ctx, path, true);
+                          return null;
+                      }
+                      if (code >= 200 && code < 300) {
+                          return new JSONArray(readStream(conn));
+                      }
+                  } catch (Exception ignored) {
+                  } finally {
+                      if (conn != null) conn.disconnect();
+                  }
+                  return null;
+              }
+
+              public static boolean sendApiAction(Context ctx, String method, String path, String jsonBody, boolean retried) {
+                  HttpURLConnection conn = null;
+                  try {
+                      conn = (HttpURLConnection) new URL(getApi(ctx) + path).openConnection();
+                      conn.setRequestMethod(method);
+                      conn.setConnectTimeout(10000);
+                      conn.setReadTimeout(10000);
+                      conn.setRequestProperty("Authorization", "Bearer " + getToken(ctx));
+                      conn.setRequestProperty("Content-Type", "application/json");
+                      if (jsonBody != null) {
+                          conn.setDoOutput(true);
+                          try (OutputStream os = conn.getOutputStream()) {
+                              os.write(jsonBody.getBytes(StandardCharsets.UTF_8));
+                          }
+                      }
+                      int code = conn.getResponseCode();
+                      if (code == 401 && !retried) {
+                          conn.disconnect();
+                          if (refreshAccessToken(ctx)) return sendApiAction(ctx, method, path, jsonBody, true);
+                          return false;
+                      }
+                      return code >= 200 && code < 300;
+                  } catch (Exception ignored) {
+                      return false;
+                  } finally {
+                      if (conn != null) conn.disconnect();
+                  }
+              }
+
+              private static String readStream(HttpURLConnection conn) throws Exception {
+                  StringBuilder sb = new StringBuilder();
+                  try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                      String line;
+                      while ((line = br.readLine()) != null) sb.append(line);
+                  }
+                  return sb.toString();
+              }
+          }'''
+              java_files['PermissionGateActivity.java'] = r'''package com.apnabazar.callalerts;
+
+          import android.app.Activity;
+          import android.app.NotificationManager;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.PowerManager;
+          import android.provider.Settings;
+          import android.util.TypedValue;
+          import android.view.Gravity;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import androidx.annotation.NonNull;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
+          import java.lang.reflect.Method;
+
+          public class PermissionGateActivity extends Activity {
+              public static final String EXTRA_ROLE = "ab_role";
+              public static final String EXTRA_APP_NAME = "ab_app_name";
+              public static final String EXTRA_FORCE_SHOW = "ab_force_show";
+              private static final int REQ_NOTIF = 701;
+              private static final int REQ_LOC = 702;
+
+              private String role = "vendor";
+              private String appName = "ApnaBazar";
+              private boolean forceShow = false;
+              private LinearLayout listContainer;
+              private TextView mainActionBtn;
+
+              public static boolean isNotifGranted(Context ctx) {
+                  if (Build.VERSION.SDK_INT < 33) return true;
+                  return ContextCompat.checkSelfPermission(ctx, "android.permission.POST_NOTIFICATIONS") == PackageManager.PERMISSION_GRANTED;
+              }
+
+              public static boolean isOverlayGranted(Context ctx) {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true;
+                  return Settings.canDrawOverlays(ctx);
+              }
+
+              public static boolean isBatteryUnrestricted(Context ctx) {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true;
+                  PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                  return pm == null || pm.isIgnoringBatteryOptimizations(ctx.getPackageName());
+              }
+
+              public static boolean isFullScreenGranted(Context ctx) {
+                  if (Build.VERSION.SDK_INT < 34) return true;
+                  try {
+                      NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+                      if (nm == null) return true;
+                      Method m = NotificationManager.class.getMethod("canUseFullScreenIntent");
+                      Object res = m.invoke(nm);
+                      return !(res instanceof Boolean) || (Boolean) res;
+                  } catch (Exception e) {
+                      return true;
+                  }
+              }
+
+              public static boolean isLocationRequired(String role) {
+                  return "delivery".equalsIgnoreCase(role) || "vendor".equalsIgnoreCase(role);
+              }
+
+              public static boolean isLocationGranted(Context ctx) {
+                  return ContextCompat.checkSelfPermission(ctx, "android.permission.ACCESS_FINE_LOCATION") == PackageManager.PERMISSION_GRANTED;
+              }
+
+              public static boolean needsOemAutostart() {
+                  String m = (Build.MANUFACTURER == null ? "" : Build.MANUFACTURER).toLowerCase();
+                  return m.contains("xiaomi") || m.contains("redmi") || m.contains("poco")
+                      || m.contains("vivo") || m.contains("iqoo")
+                      || m.contains("oppo") || m.contains("realme") || m.contains("oneplus")
+                      || m.contains("huawei") || m.contains("honor") || m.contains("tecno") || m.contains("infinix");
+              }
+
+              public static boolean allMandatoryGranted(Context ctx, String role) {
+                  boolean ok = isNotifGranted(ctx)
+                      && isOverlayGranted(ctx)
+                      && isBatteryUnrestricted(ctx)
+                      && isFullScreenGranted(ctx);
+                  if (isLocationRequired(role)) {
+                      ok = ok && isLocationGranted(ctx);
+                  }
+                  return ok;
+              }
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  Intent it = getIntent();
+                  if (it != null) {
+                      if (it.getStringExtra(EXTRA_ROLE) != null) role = it.getStringExtra(EXTRA_ROLE);
+                      if (it.getStringExtra(EXTRA_APP_NAME) != null) appName = it.getStringExtra(EXTRA_APP_NAME);
+                      forceShow = it.getBooleanExtra(EXTRA_FORCE_SHOW, false);
+                  }
+
+                  ScrollView sv = new ScrollView(this);
+                  sv.setFillViewport(true);
+                  sv.setBackgroundColor(Color.parseColor("#0B1120"));
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(dp(18), dp(36), dp(18), dp(26));
+
+                  TextView icon = new TextView(this);
+                  icon.setText("🔔");
+                  icon.setTextSize(TypedValue.COMPLEX_UNIT_SP, 42);
+                  icon.setGravity(Gravity.CENTER);
+                  root.addView(icon);
+
+                  TextView title = new TextView(this);
+                  title.setText(appName + " — 24/7 Setup");
+                  title.setTextColor(Color.WHITE);
+                  title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21);
+                  title.setTypeface(null, Typeface.BOLD);
+                  title.setGravity(Gravity.CENTER);
+                  LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                  tLp.topMargin = dp(8);
+                  title.setLayoutParams(tLp);
+                  root.addView(title);
+
+                  TextView subHint = new TextView(this);
+                  subHint.setText("Login ya Create Account se pehle ye permissions allow karo taaki phone lock ya switch off hoke on hone par bhi 24/7 video-call jaisa order/KYC alert aaye.");
+                  subHint.setTextColor(Color.parseColor("#CBD5E1"));
+                  subHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+                  subHint.setGravity(Gravity.CENTER);
+                  subHint.setLineSpacing(dp(3), 1f);
+                  LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                  sLp.topMargin = dp(8);
+                  sLp.bottomMargin = dp(18);
+                  subHint.setLayoutParams(sLp);
+                  root.addView(subHint);
+
+                  listContainer = new LinearLayout(this);
+                  listContainer.setOrientation(LinearLayout.VERTICAL);
+                  root.addView(listContainer);
+
+                  mainActionBtn = new TextView(this);
+                  mainActionBtn.setTextColor(Color.WHITE);
+                  mainActionBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+                  mainActionBtn.setTypeface(null, Typeface.BOLD);
+                  mainActionBtn.setGravity(Gravity.CENTER);
+                  mainActionBtn.setPadding(dp(16), dp(15), dp(16), dp(15));
+                  LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                  bLp.topMargin = dp(18);
+                  mainActionBtn.setLayoutParams(bLp);
+                  root.addView(mainActionBtn);
+
+                  sv.addView(root);
+                  setContentView(sv);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  renderChecklist();
+                  if (!forceShow && allMandatoryGranted(this, role) && (!needsOemAutostart() || ApnaCallConfig.isAutostartConfirmed(this))) {
+                      finish();
+                  }
+              }
+
+              private void renderChecklist() {
+                  listContainer.removeAllViews();
+
+                  boolean notifOk = isNotifGranted(this);
+                  boolean overlayOk = isOverlayGranted(this);
+                  boolean batteryOk = isBatteryUnrestricted(this);
+                  boolean fsOk = isFullScreenGranted(this);
+                  boolean locReq = isLocationRequired(role);
+                  boolean locOk = !locReq || isLocationGranted(this);
+                  boolean showAuto = needsOemAutostart();
+                  boolean autoOk = ApnaCallConfig.isAutostartConfirmed(this);
+
+                  addPermRow("🔔 Notifications", "Order / KYC alerts aur loud ringtone ke liye", notifOk, true, this::openNotifPermission);
+                  addPermRow("📱 Display Over Other Apps", "Home screen aur dusre apps ke upar video-call popup ke liye", overlayOk, true, this::openOverlaySettings);
+                  addPermRow("🔋 Battery Unrestricted (24/7)", "App close ya phone sleep hone par bhi 24/7 alert chalu rakhne ke liye", batteryOk, true, this::openBatterySettings);
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      addPermRow("📞 Full-Screen Lock Alerts", "Lock screen par WhatsApp call jaisa screen wake karne ke liye", fsOk, true, this::openFullScreenSettings);
+                  }
+                  if (locReq) {
+                      addPermRow("📍 Live Location (GPS)", "Shop pin aur live delivery route map ke liye", locOk, true, this::openLocationPermission);
+                  }
+                  if (showAuto) {
+                      addPermRow("🔄 Auto-Start (Switch-Off On)", "Phone restart hote hi bina app khole auto-start hone ke liye", autoOk, false, this::openOemAutostart);
+                  }
+
+                  boolean mandatoryDone = notifOk && overlayOk && batteryOk && fsOk && locOk;
+
+                  GradientDrawable btnBg = new GradientDrawable();
+                  btnBg.setCornerRadius(dp(16));
+                  if (!mandatoryDone) {
+                      btnBg.setColor(Color.parseColor("#059669"));
+                      mainActionBtn.setBackground(btnBg);
+                      mainActionBtn.setText("⚡ ALLOW NEXT REQUIRED PERMISSION  ›");
+                      mainActionBtn.setOnClickListener(v -> triggerNextMissing());
+                  } else {
+                      btnBg.setColor(Color.parseColor("#10B981"));
+                      mainActionBtn.setBackground(btnBg);
+                      mainActionBtn.setText("✅ ALL READY — CONTINUE TO LOGIN / SIGNUP");
+                      mainActionBtn.setOnClickListener(v -> {
+                          ApnaCallConfig.setAutostartConfirmed(this, true);
+                          finish();
+                      });
+                  }
+              }
+
+              private void triggerNextMissing() {
+                  if (!isNotifGranted(this)) { openNotifPermission(); return; }
+                  if (!isOverlayGranted(this)) { openOverlaySettings(); return; }
+                  if (!isBatteryUnrestricted(this)) { openBatterySettings(); return; }
+                  if (Build.VERSION.SDK_INT >= 34 && !isFullScreenGranted(this)) { openFullScreenSettings(); return; }
+                  if (isLocationRequired(role) && !isLocationGranted(this)) { openLocationPermission(); return; }
+                  if (needsOemAutostart() && !ApnaCallConfig.isAutostartConfirmed(this)) { openOemAutostart(); return; }
+                  finish();
+              }
+
+              private void addPermRow(String titleTxt, String descTxt, boolean granted, boolean required, Runnable onClick) {
+                  LinearLayout card = new LinearLayout(this);
+                  card.setOrientation(LinearLayout.HORIZONTAL);
+                  card.setGravity(Gravity.CENTER_VERTICAL);
+                  card.setPadding(dp(14), dp(13), dp(14), dp(13));
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setCornerRadius(dp(16));
+                  bg.setColor(granted ? Color.parseColor("#0D3B31") : Color.parseColor("#1E293B"));
+                  bg.setStroke(dp(1), granted ? Color.parseColor("#10B981") : Color.parseColor("#334155"));
+                  card.setBackground(bg);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                  lp.bottomMargin = dp(10);
+                  card.setLayoutParams(lp);
+
+                  LinearLayout left = new LinearLayout(this);
+                  left.setOrientation(LinearLayout.VERTICAL);
+                  left.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+                  TextView t1 = new TextView(this);
+                  t1.setText(titleTxt + (required && !granted ? " *" : ""));
+                  t1.setTextColor(Color.WHITE);
+                  t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+                  t1.setTypeface(null, Typeface.BOLD);
+                  left.addView(t1);
+
+                  TextView t2 = new TextView(this);
+                  t2.setText(descTxt);
+                  t2.setTextColor(Color.parseColor("#94A3B8"));
+                  t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                  t2.setPadding(0, dp(3), dp(8), 0);
+                  left.addView(t2);
+
+                  TextView pill = new TextView(this);
+                  pill.setText(granted ? "✅ ON" : "ALLOW ›");
+                  pill.setTextColor(Color.WHITE);
+                  pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                  pill.setTypeface(null, Typeface.BOLD);
+                  pill.setPadding(dp(12), dp(8), dp(12), dp(8));
+                  GradientDrawable pBg = new GradientDrawable();
+                  pBg.setCornerRadius(dp(99));
+                  pBg.setColor(granted ? Color.parseColor("#059669") : Color.parseColor("#EA580C"));
+                  pill.setBackground(pBg);
+
+                  card.addView(left);
+                  card.addView(pill);
+                  card.setOnClickListener(v -> onClick.run());
+                  listContainer.addView(card);
+              }
+
+              private void openNotifPermission() {
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      if (ActivityCompat.shouldShowRequestPermissionRationale(this, "android.permission.POST_NOTIFICATIONS") || !prefsTried("notif_asked")) {
+                          markTried("notif_asked");
+                          ActivityCompat.requestPermissions(this, new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_NOTIF);
+                          return;
+                      }
+                  }
+                  try {
+                      Intent i = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                      i.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+                      startActivity(i);
+                  } catch (Exception e) {
+                      openThisAppDetails();
+                  }
+              }
+
+              private void openLocationPermission() {
+                  if (ActivityCompat.shouldShowRequestPermissionRationale(this, "android.permission.ACCESS_FINE_LOCATION") || !prefsTried("loc_asked")) {
+                      markTried("loc_asked");
+                      ActivityCompat.requestPermissions(this, new String[]{"android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION"}, REQ_LOC);
+                      return;
+                  }
+                  openThisAppDetails();
+              }
+
+              private void openOverlaySettings() {
+                  try {
+                      Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
+                      startActivity(i);
+                  } catch (Exception e) {
+                      openThisAppDetails();
+                  }
+              }
+
+              private void openBatterySettings() {
+                  try {
+                      Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                      i.setData(Uri.parse("package:" + getPackageName()));
+                      startActivity(i);
+                  } catch (Exception e) {
+                      try {
+                          startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                      } catch (Exception e2) {
+                          openThisAppDetails();
+                      }
+                  }
+              }
+
+              private void openFullScreenSettings() {
+                  try {
+                      Intent i = new Intent("android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT");
+                      i.setData(Uri.parse("package:" + getPackageName()));
+                      startActivity(i);
+                  } catch (Exception e) {
+                      openThisAppDetails();
+                  }
+              }
+
+              private void openOemAutostart() {
+                  ApnaCallConfig.setAutostartConfirmed(this, true);
+                  Intent[] oemIntents = new Intent[]{
+                      new Intent().setComponent(new ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")),
+                      new Intent().setComponent(new ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity")),
+                      new Intent().setComponent(new ComponentName("com.oplus.safecenter", "com.oplus.safecenter.permission.startup.StartupAppListActivity")),
+                      new Intent().setComponent(new ComponentName("com.oppo.safe", "com.oppo.safe.permission.startup.StartupAppListActivity")),
+                      new Intent().setComponent(new ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager")),
+                      new Intent().setComponent(new ComponentName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity")),
+                      new Intent().setComponent(new ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity")),
+                      new Intent().setComponent(new ComponentName("com.samsung.android.lool", "com.samsung.android.sm.battery.ui.BatteryActivity")),
+                  };
+                  for (Intent i : oemIntents) {
+                      try {
+                          if (getPackageManager().resolveActivity(i, PackageManager.MATCH_DEFAULT_ONLY) != null) {
+                              startActivity(i);
+                              return;
+                          }
+                      } catch (Exception ignored) {}
+                  }
+                  openThisAppDetails();
+              }
+
+              private void openThisAppDetails() {
+                  try {
+                      Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()));
+                      startActivity(i);
+                  } catch (Exception ignored) {}
+              }
+
+              private boolean prefsTried(String k) {
+                  return ApnaCallConfig.prefs(this).getBoolean(k, false);
+              }
+
+              private void markTried(String k) {
+                  ApnaCallConfig.prefs(this).edit().putBoolean(k, true).apply();
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                  renderChecklist();
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (allMandatoryGranted(this, role)) {
+                      super.onBackPressed();
+                  }
+              }
+
+              private int dp(int v) {
+                  return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
+              }
+          }'''
+              java_files['IncomingCallService.java'] = r'''package com.apnabazar.callalerts;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.media.AudioAttributes;
+          import android.media.AudioManager;
+          import android.media.MediaPlayer;
+          import android.media.RingtoneManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.os.PowerManager;
+          import android.os.VibrationEffect;
+          import android.os.Vibrator;
+          import android.os.VibratorManager;
+          import androidx.core.app.NotificationCompat;
+
+          public class IncomingCallService extends Service {
+              public static final String CHANNEL_ID = "ab_urgent_call_v2";
+              public static final int NOTIF_ID = 9941;
+              public static final String ACTION_START = "com.apnabazar.callalerts.START_CALL";
+              public static final String ACTION_STOP = "com.apnabazar.callalerts.STOP_CALL";
+              public static final String ACTION_MUTE_TOGGLE = "com.apnabazar.callalerts.MUTE_TOGGLE";
+
+              public static volatile boolean isRinging = false;
+              public static volatile boolean isMuted = false;
+              public static volatile String activeKey = "";
+
+              private MediaPlayer mediaPlayer;
+              private Vibrator vibrator;
+              private PowerManager.WakeLock wakeLock;
+
+              public static void startCall(Context ctx, String key, String id, String kind, String title, String subtitle, String details, boolean isTest) {
+                  if (isRinging && key != null && key.equals(activeKey)) return;
+                  Intent i = new Intent(ctx.getApplicationContext(), IncomingCallService.class);
+                  i.setAction(ACTION_START);
+                  i.putExtra("key", key == null ? "" : key);
+                  i.putExtra("id", id == null ? "" : id);
+                  i.putExtra("kind", kind == null ? "order" : kind);
+                  i.putExtra("title", title == null ? "New ApnaBazar Alert" : title);
+                  i.putExtra("subtitle", subtitle == null ? "INCOMING ALERT" : subtitle);
+                  i.putExtra("details", details == null ? "" : details);
+                  i.putExtra("isTest", isTest);
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          ctx.getApplicationContext().startForegroundService(i);
+                      } else {
+                          ctx.getApplicationContext().startService(i);
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              public static void stopCall(Context ctx) {
+                  isRinging = false;
+                  isMuted = false;
+                  activeKey = "";
+                  Intent i = new Intent(ctx.getApplicationContext(), IncomingCallService.class);
+                  i.setAction(ACTION_STOP);
+                  try {
+                      ctx.getApplicationContext().startService(i);
+                  } catch (Exception ignored) {}
+              }
+
+              public static void toggleMute(Context ctx) {
+                  Intent i = new Intent(ctx.getApplicationContext(), IncomingCallService.class);
+                  i.setAction(ACTION_MUTE_TOGGLE);
+                  try {
+                      ctx.getApplicationContext().startService(i);
+                  } catch (Exception ignored) {}
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  String action = intent != null ? intent.getAction() : null;
+                  if (ACTION_STOP.equals(action)) {
+                      stopEverything();
+                      stopForeground(true);
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  if (ACTION_MUTE_TOGGLE.equals(action)) {
+                      isMuted = !isMuted;
+                      if (isMuted) {
+                          stopAudioAndVibration();
+                      } else if (isRinging) {
+                          startLoudRingtone();
+                          startContinuousVibration();
+                      }
+                      return START_STICKY;
+                  }
+
+                  String key = intent != null ? intent.getStringExtra("key") : "";
+                  String id = intent != null ? intent.getStringExtra("id") : "";
+                  String kind = intent != null ? intent.getStringExtra("kind") : "order";
+                  String title = intent != null ? intent.getStringExtra("title") : "New ApnaBazar Alert";
+                  String subtitle = intent != null ? intent.getStringExtra("subtitle") : "INCOMING ALERT";
+                  String details = intent != null ? intent.getStringExtra("details") : "";
+                  boolean isTest = intent != null && intent.getBooleanExtra("isTest", false);
+
+                  isRinging = true;
+                  isMuted = false;
+                  activeKey = key != null ? key : "";
+
+                  createChannel();
+                  acquireWakeLock();
+
+                  Intent fullScreenIntent = new Intent(this, IncomingCallActivity.class);
+                  fullScreenIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                  fullScreenIntent.putExtra("key", key);
+                  fullScreenIntent.putExtra("id", id);
+                  fullScreenIntent.putExtra("kind", kind);
+                  fullScreenIntent.putExtra("title", title);
+                  fullScreenIntent.putExtra("subtitle", subtitle);
+                  fullScreenIntent.putExtra("details", details);
+                  fullScreenIntent.putExtra("isTest", isTest);
+
+                  int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
+                  PendingIntent fullScreenPI = PendingIntent.getActivity(this, 9942, fullScreenIntent, piFlags);
+
+                  Intent stopIntent = new Intent(this, IncomingCallService.class);
+                  stopIntent.setAction(ACTION_STOP);
+                  PendingIntent stopPI = PendingIntent.getService(this, 9943, stopIntent, piFlags);
+
+                  Notification notif = new NotificationCompat.Builder(this, CHANNEL_ID)
+                      .setSmallIcon(android.R.drawable.sym_call_incoming)
+                      .setContentTitle(subtitle + " · " + title)
+                      .setContentText(details.isEmpty() ? "Slide to accept or skip" : details)
+                      .setPriority(NotificationCompat.PRIORITY_MAX)
+                      .setCategory(NotificationCompat.CATEGORY_CALL)
+                      .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                      .setOngoing(true)
+                      .setAutoCancel(false)
+                      .setFullScreenIntent(fullScreenPI, true)
+                      .setContentIntent(fullScreenPI)
+                      .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop Ring", stopPI)
+                      .build();
+
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(NOTIF_ID, notif, 2);
+                  } else {
+                      startForeground(NOTIF_ID, notif);
+                  }
+
+                  startLoudRingtone();
+                  startContinuousVibration();
+
+                  try {
+                      startActivity(fullScreenIntent);
+                  } catch (Exception ignored) {}
+
+                  return START_STICKY;
+              }
+
+              private void createChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "ApnaBazar Urgent Call Alerts", NotificationManager.IMPORTANCE_HIGH);
+                      ch.setDescription("WhatsApp-style full screen order and KYC alerts");
+                      ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                      ch.setBypassDnd(true);
+                      ch.setSound(null, null);
+                      ch.enableVibration(false);
+                      NotificationManager nm = getSystemService(NotificationManager.class);
+                      if (nm != null) nm.createNotificationChannel(ch);
+                  }
+              }
+
+              @SuppressWarnings("deprecation")
+              private void acquireWakeLock() {
+                  try {
+                      PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                      if (pm != null) {
+                          if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+                          wakeLock = pm.newWakeLock(PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE, "ApnaBazar:IncomingCallWake");
+                          wakeLock.acquire(120_000L);
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private void startLoudRingtone() {
+                  stopAudioOnly();
+                  try {
+                      Uri uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                      if (uri == null) uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
+                      if (uri == null) uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+                      mediaPlayer = new MediaPlayer();
+                      mediaPlayer.setDataSource(this, uri);
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                          mediaPlayer.setAudioAttributes(new AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                              .build());
+                      } else {
+                          mediaPlayer.setAudioStreamType(AudioManager.STREAM_RING);
+                      }
+                      mediaPlayer.setLooping(true);
+                      mediaPlayer.setVolume(1.0f, 1.0f);
+                      mediaPlayer.prepare();
+                      mediaPlayer.start();
+                  } catch (Exception ignored) {}
+              }
+
+              private void startContinuousVibration() {
+                  try {
+                      if (Build.VERSION.SDK_INT >= 31) {
+                          VibratorManager vm = (VibratorManager) getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                          vibrator = vm != null ? vm.getDefaultVibrator() : null;
+                      } else {
+                          vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+                      }
+                      if (vibrator != null && vibrator.hasVibrator()) {
+                          long[] pattern = new long[]{0, 650, 250, 650, 250};
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                              vibrator.vibrate(VibrationEffect.createWaveform(pattern, 0));
+                          } else {
+                              vibrator.vibrate(pattern, 0);
+                          }
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private void stopAudioOnly() {
+                  try {
+                      if (mediaPlayer != null) {
+                          if (mediaPlayer.isPlaying()) mediaPlayer.stop();
+                          mediaPlayer.reset();
+                          mediaPlayer.release();
+                          mediaPlayer = null;
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private void stopAudioAndVibration() {
+                  stopAudioOnly();
+                  try { if (vibrator != null) vibrator.cancel(); } catch (Exception ignored) {}
+              }
+
+              private void stopEverything() {
+                  isRinging = false;
+                  isMuted = false;
+                  activeKey = "";
+                  stopAudioAndVibration();
+                  try {
+                      if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+                      wakeLock = null;
+                  } catch (Exception ignored) {}
+              }
+
+              @Override
+              public void onDestroy() {
+                  stopEverything();
+                  super.onDestroy();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) { return null; }
+          }'''
+              java_files['IncomingCallActivity.java'] = r'''package com.apnabazar.callalerts;
+
+          import android.animation.ObjectAnimator;
+          import android.animation.PropertyValuesHolder;
+          import android.animation.ValueAnimator;
+          import android.app.Activity;
+          import android.app.KeyguardManager;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Paint;
+          import android.graphics.RectF;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.VibrationEffect;
+          import android.os.Vibrator;
+          import android.util.TypedValue;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import java.util.concurrent.Executors;
+
+          public class IncomingCallActivity extends Activity {
+              private String callKey = "", itemId = "", kind = "order";
+              private boolean isTest = false;
+              private long startMs = 0;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private TextView timerView, muteBtn;
+
+              private final Runnable tickRunnable = new Runnable() {
+                  @Override
+                  public void run() {
+                      if (timerView != null) {
+                          long sec = Math.max(0, (System.currentTimeMillis() - startMs) / 1000);
+                          timerView.setText(String.format("%02d:%02d", sec / 60, sec % 60));
+                      }
+                      handler.postDelayed(this, 1000);
+                  }
+              };
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                      setShowWhenLocked(true);
+                      setTurnScreenOn(true);
+                  } else {
+                      getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
+                  }
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+                  Intent it = getIntent();
+                  callKey = it.getStringExtra("key") != null ? it.getStringExtra("key") : "";
+                  itemId = it.getStringExtra("id") != null ? it.getStringExtra("id") : "";
+                  kind = it.getStringExtra("kind") != null ? it.getStringExtra("kind") : "order";
+                  isTest = it.getBooleanExtra("isTest", false);
+                  String title = it.getStringExtra("title") != null ? it.getStringExtra("title") : "New Order Alert";
+                  String subtitle = it.getStringExtra("subtitle") != null ? it.getStringExtra("subtitle") : "INCOMING ALERT";
+                  String details = it.getStringExtra("details") != null ? it.getStringExtra("details") : "ApnaBazar Baghpat";
+
+                  boolean isKyc = "vendor_kyc".equals(kind) || "rider_kyc".equals(kind);
+                  boolean isRto = "rto".equals(kind);
+
+                  int[] bgColors = isKyc
+                      ? new int[]{Color.parseColor("#4F46E5"), Color.parseColor("#1E1B4B"), Color.parseColor("#020617")}
+                      : isRto
+                          ? new int[]{Color.parseColor("#E11D48"), Color.parseColor("#881337"), Color.parseColor("#020617")}
+                          : new int[]{Color.parseColor("#059669"), Color.parseColor("#064E3B"), Color.parseColor("#020617")};
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setGravity(Gravity.CENTER_HORIZONTAL);
+                  root.setPadding(dp(20), dp(42), dp(20), dp(26));
+                  root.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, bgColors));
+
+                  LinearLayout topBar = new LinearLayout(this);
+                  topBar.setOrientation(LinearLayout.HORIZONTAL);
+                  topBar.setGravity(Gravity.CENTER_VERTICAL);
+                  topBar.setLayoutParams(new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+                  TextView badge = makePill("● " + subtitle, Color.argb(110, 0, 0, 0), Color.parseColor("#A7F3D0"));
+                  badge.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                  topBar.addView(badge);
+
+                  timerView = makePill("00:00", Color.argb(110, 0, 0, 0), Color.WHITE);
+                  LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                  tLp.setMarginStart(dp(8));
+                  timerView.setLayoutParams(tLp);
+                  topBar.addView(timerView);
+
+                  muteBtn = makePill("🔊 ON", Color.argb(60, 255, 255, 255), Color.WHITE);
+                  LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                  mLp.setMarginStart(dp(8));
+                  muteBtn.setLayoutParams(mLp);
+                  muteBtn.setOnClickListener(v -> {
+                      IncomingCallService.toggleMute(this);
+                      muteBtn.setText(IncomingCallService.isMuted ? "🔇 Muted" : "🔊 ON");
+                  });
+                  topBar.addView(muteBtn);
+                  root.addView(topBar);
+
+                  LinearLayout center = new LinearLayout(this);
+                  center.setOrientation(LinearLayout.VERTICAL);
+                  center.setGravity(Gravity.CENTER);
+                  center.setLayoutParams(new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+                  TextView avatar = new TextView(this);
+                  String emoji = "vendor_kyc".equals(kind) ? "🏪" : "rider_kyc".equals(kind) ? "🪪" : "delivery".equals(kind) ? "🛵" : isRto ? "⚠️" : "🏪";
+                  avatar.setText(emoji);
+                  avatar.setTextSize(TypedValue.COMPLEX_UNIT_SP, 44);
+                  avatar.setGravity(Gravity.CENTER);
+                  GradientDrawable avBg = new GradientDrawable();
+                  avBg.setShape(GradientDrawable.OVAL);
+                  avBg.setColor(Color.argb(50, 255, 255, 255));
+                  avBg.setStroke(dp(3), Color.argb(170, 255, 255, 255));
+                  avatar.setBackground(avBg);
+                  avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(110), dp(110)));
+                  center.addView(avatar);
+
+                  ObjectAnimator pulse = ObjectAnimator.ofPropertyValuesHolder(
+                      avatar,
+                      PropertyValuesHolder.ofFloat("scaleX", 1f, 1.12f, 1f),
+                      PropertyValuesHolder.ofFloat("scaleY", 1f, 1.12f, 1f)
+                  );
+                  pulse.setDuration(1100);
+                  pulse.setRepeatCount(ValueAnimator.INFINITE);
+                  pulse.start();
+
+                  TextView titleTv = new TextView(this);
+                  titleTv.setText(title);
+                  titleTv.setTextColor(Color.WHITE);
+                  titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 25);
+                  titleTv.setTypeface(null, Typeface.BOLD);
+                  titleTv.setGravity(Gravity.CENTER);
+                  LinearLayout.LayoutParams ttLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                  ttLp.topMargin = dp(18);
+                  titleTv.setLayoutParams(ttLp);
+                  center.addView(titleTv);
+
+                  TextView detailsTv = new TextView(this);
+                  detailsTv.setText(details);
+                  detailsTv.setTextColor(Color.parseColor("#E2E8F0"));
+                  detailsTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+                  detailsTv.setLineSpacing(dp(4), 1f);
+                  detailsTv.setPadding(dp(16), dp(14), dp(16), dp(14));
+                  GradientDrawable cardBg = new GradientDrawable();
+                  cardBg.setCornerRadius(dp(18));
+                  cardBg.setColor(Color.argb(130, 15, 23, 42));
+                  cardBg.setStroke(dp(1), Color.argb(55, 255, 255, 255));
+                  detailsTv.setBackground(cardBg);
+                  LinearLayout.LayoutParams dtLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                  dtLp.topMargin = dp(16);
+                  detailsTv.setLayoutParams(dtLp);
+                  center.addView(detailsTv);
+                  root.addView(center);
+
+                  LinearLayout actions = new LinearLayout(this);
+                  actions.setOrientation(LinearLayout.VERTICAL);
+                  actions.setLayoutParams(new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+                  if (isKyc) {
+                      actions.addView(makeSlider("SLIDE TO REVIEW KYC & PHOTOS  ››", "👁️", Color.parseColor("#2563EB"), () -> handleSlide("review")));
+                      actions.addView(makeSlider("SLIDE TO APPROVE KYC  ››", "✅", Color.parseColor("#059669"), () -> handleSlide("approve")));
+                      actions.addView(makeSlider("SLIDE TO SKIP  ››", "⏭️", Color.argb(65, 255, 255, 255), () -> handleSlide("skip")));
+                      actions.addView(makeSlider("SLIDE TO REJECT / CANCEL  ››", "❌", Color.parseColor("#E11D48"), () -> handleSlide("reject")));
+                  } else {
+                      actions.addView(makeSlider("SLIDE TO ACCEPT ORDER  ››", "✅", Color.parseColor("#059669"), () -> handleSlide("accept")));
+                      actions.addView(makeSlider("SLIDE TO SKIP  ››", "⏭️", Color.argb(65, 255, 255, 255), () -> handleSlide("skip")));
+                      actions.addView(makeSlider("SLIDE TO CANCEL / REJECT  ››", "❌", Color.parseColor("#E11D48"), () -> handleSlide("reject")));
+                  }
+
+                  root.addView(actions);
+                  setContentView(root);
+                  startMs = System.currentTimeMillis();
+                  handler.post(tickRunnable);
+              }
+
+              private TextView makePill(String text, int bgColor, int txtColor) {
+                  TextView tv = new TextView(this);
+                  tv.setText(text);
+                  tv.setTextColor(txtColor);
+                  tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+                  tv.setTypeface(null, Typeface.BOLD);
+                  tv.setPadding(dp(12), dp(7), dp(12), dp(7));
+                  GradientDrawable d = new GradientDrawable();
+                  d.setCornerRadius(dp(99));
+                  d.setColor(bgColor);
+                  tv.setBackground(d);
+                  return tv;
+              }
+
+              private SlideBarView makeSlider(String label, String icon, int color, Runnable onComplete) {
+                  SlideBarView s = new SlideBarView(this, label, icon, color, onComplete);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(56));
+                  lp.topMargin = dp(9);
+                  s.setLayoutParams(lp);
+                  return s;
+              }
+
+              private void handleSlide(String action) {
+                  IncomingCallService.stopCall(this);
+                  if (!isTest && !callKey.isEmpty()) {
+                      ApnaCallConfig.markSkipped(this, callKey);
+                  }
+                  if ("skip".equals(action) || isTest) {
+                      finishAndRemoveTask();
+                      return;
+                  }
+
+                  final Context appCtx = getApplicationContext();
+                  final String fAction = action, fId = itemId, fKind = kind;
+                  Executors.newSingleThreadExecutor().execute(() -> {
+                      boolean handledNatively = false;
+                      if ("delivery".equals(fKind) && "accept".equals(fAction)) {
+                          handledNatively = ApnaCallConfig.sendApiAction(appCtx, "POST", "/delivery/" + fId + "/pickup", "{}", false);
+                      } else if ("vendor_kyc".equals(fKind) && ("approve".equals(fAction) || "reject".equals(fAction))) {
+                          String st = "approve".equals(fAction) ? "approved" : "blocked";
+                          handledNatively = ApnaCallConfig.sendApiAction(appCtx, "POST", "/admin/vendors/" + fId + "/status", "{\"status\":\"" + st + "\"}", false);
+                      } else if ("rider_kyc".equals(fKind) && ("approve".equals(fAction) || "reject".equals(fAction))) {
+                          String st = "approve".equals(fAction) ? "verified" : "rejected";
+                          handledNatively = ApnaCallConfig.sendApiAction(appCtx, "POST", "/admin/delivery/" + fId + "/kyc", "{\"kyc_status\":\"" + st + "\"}", false);
+                      }
+                      if (!handledNatively) {
+                          ApnaCallConfig.savePendingAction(appCtx, fAction, fId, fKind);
+                      }
+                  });
+
+                  Runnable launchMain = () -> {
+                      Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
+                      if (launch != null) {
+                          launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                          launch.putExtra("ab_call_action", action);
+                          launch.putExtra("ab_call_id", itemId);
+                          launch.putExtra("ab_call_kind", kind);
+                          startActivity(launch);
+                      }
+                      finishAndRemoveTask();
+                  };
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+                      if (km != null && km.isKeyguardLocked()) {
+                          km.requestDismissKeyguard(this, new KeyguardManager.KeyguardDismissCallback() {
+                              @Override public void onDismissSucceeded() { launchMain.run(); }
+                              @Override public void onDismissCancelled() { finishAndRemoveTask(); }
+                              @Override public void onDismissError() { launchMain.run(); }
+                          });
+                          return;
+                      }
+                  }
+                  launchMain.run();
+              }
+
+              @Override
+              public void onBackPressed() {}
+
+              @Override
+              protected void onDestroy() {
+                  handler.removeCallbacks(tickRunnable);
+                  super.onDestroy();
+              }
+
+              private int dp(int v) {
+                  return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
+              }
+
+              private static class SlideBarView extends View {
+                  private final String label, icon;
+                  private final Runnable onComplete;
+                  private final Paint trackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Paint knobPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Paint iconPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final RectF rect = new RectF();
+                  private float dragX = 0f, startX = 0f;
+                  private boolean dragging = false, triggered = false;
+
+                  SlideBarView(Context ctx, String label, String icon, int trackColor, Runnable onComplete) {
+                      super(ctx);
+                      this.label = label;
+                      this.icon = icon;
+                      this.onComplete = onComplete;
+                      float d = ctx.getResources().getDisplayMetrics().density;
+                      trackPaint.setColor(trackColor);
+                      fillPaint.setColor(Color.argb(65, 255, 255, 255));
+                      borderPaint.setStyle(Paint.Style.STROKE);
+                      borderPaint.setStrokeWidth(1.5f * d);
+                      borderPaint.setColor(Color.argb(95, 255, 255, 255));
+                      knobPaint.setColor(Color.WHITE);
+                      textPaint.setColor(Color.WHITE);
+                      textPaint.setTextSize(12.5f * d);
+                      textPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+                      textPaint.setTextAlign(Paint.Align.CENTER);
+                      iconPaint.setColor(Color.parseColor("#0F172A"));
+                      iconPaint.setTextSize(19f * d);
+                      iconPaint.setTextAlign(Paint.Align.CENTER);
+                  }
+
+                  @Override
+                  protected void onDraw(Canvas c) {
+                      super.onDraw(c);
+                      float w = getWidth(), h = getHeight(), r = h / 2f;
+                      float pad = h * 0.08f, knobR = (h - pad * 2f) / 2f, maxDrag = Math.max(1f, w - h);
+                      rect.set(0, 0, w, h);
+                      c.drawRoundRect(rect, r, r, trackPaint);
+                      if (dragX > 0) {
+                          rect.set(0, 0, Math.min(w, h + dragX), h);
+                          c.drawRoundRect(rect, r, r, fillPaint);
+                      }
+                      rect.set(1, 1, w - 1, h - 1);
+                      c.drawRoundRect(rect, r, r, borderPaint);
+                      float alphaRatio = Math.max(0.15f, 1f - (dragX / maxDrag));
+                      textPaint.setAlpha((int) (255 * alphaRatio));
+                      Paint.FontMetrics fm = textPaint.getFontMetrics();
+                      c.drawText(label, w / 2f + knobR * 0.55f, h / 2f - (fm.ascent + fm.descent) / 2f, textPaint);
+                      float cx = pad + knobR + dragX, cy = h / 2f;
+                      c.drawCircle(cx, cy, knobR, knobPaint);
+                      Paint.FontMetrics ifm = iconPaint.getFontMetrics();
+                      c.drawText(icon, cx, cy - (ifm.ascent + ifm.descent) / 2f, iconPaint);
+                  }
+
+                  @Override
+                  public boolean onTouchEvent(MotionEvent e) {
+                      if (triggered) return true;
+                      float maxDrag = Math.max(1f, getWidth() - getHeight());
+                      switch (e.getAction()) {
+                          case MotionEvent.ACTION_DOWN:
+                              if (e.getX() <= getHeight() * 1.45f) {
+                                  dragging = true;
+                                  startX = e.getX() - dragX;
+                                  return true;
+                              }
+                              return false;
+                          case MotionEvent.ACTION_MOVE:
+                              if (!dragging) return false;
+                              dragX = Math.max(0f, Math.min(maxDrag, e.getX() - startX));
+                              invalidate();
+                              return true;
+                          case MotionEvent.ACTION_UP:
+                          case MotionEvent.ACTION_CANCEL:
+                              if (!dragging) return false;
+                              dragging = false;
+                              if (e.getAction() == MotionEvent.ACTION_UP && dragX >= maxDrag * 0.72f) {
+                                  triggered = true;
+                                  dragX = maxDrag;
+                                  invalidate();
+                                  try {
+                                      Vibrator v = (Vibrator) getContext().getSystemService(Context.VIBRATOR_SERVICE);
+                                      if (v != null) {
+                                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) v.vibrate(VibrationEffect.createOneShot(70, VibrationEffect.DEFAULT_AMPLITUDE));
+                                          else v.vibrate(70);
+                                      }
+                                  } catch (Exception ignored) {}
+                                  if (onComplete != null) onComplete.run();
+                              } else {
+                                  ValueAnimator anim = ValueAnimator.ofFloat(dragX, 0f);
+                                  anim.setDuration(180);
+                                  anim.addUpdateListener(a -> { dragX = (float) a.getAnimatedValue(); invalidate(); });
+                                  anim.start();
+                              }
+                              return true;
+                      }
+                      return super.onTouchEvent(e);
+                  }
+              }
+          }'''
+              java_files['ApnaKeepAliveService.java'] = r'''package com.apnabazar.callalerts;
+
+          import android.app.AlarmManager;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.os.SystemClock;
+          import androidx.core.app.NotificationCompat;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.ScheduledExecutorService;
+          import java.util.concurrent.TimeUnit;
+
+          public class ApnaKeepAliveService extends Service {
+              private static final String CHANNEL_ID = "ab_24x7_keepalive";
+              private static final int NOTIF_ID = 9940;
+              private ScheduledExecutorService scheduler;
+
+              public static void start(Context ctx) {
+                  if (!ApnaCallConfig.isReady(ctx)) return;
+                  Intent i = new Intent(ctx.getApplicationContext(), ApnaKeepAliveService.class);
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          ctx.getApplicationContext().startForegroundService(i);
+                      } else {
+                          ctx.getApplicationContext().startService(i);
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              public static void stop(Context ctx) {
+                  try {
+                      ctx.getApplicationContext().stopService(new Intent(ctx.getApplicationContext(), ApnaKeepAliveService.class));
+                  } catch (Exception ignored) {}
+              }
+
+              public static void scheduleWatchdog(Context ctx) {
+                  if (!ApnaCallConfig.isReady(ctx)) return;
+                  try {
+                      AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+                      if (am == null) return;
+                      Intent i = new Intent(ctx.getApplicationContext(), ServiceRestartReceiver.class);
+                      int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
+                      PendingIntent pi = PendingIntent.getBroadcast(ctx.getApplicationContext(), 9949, i, flags);
+                      am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + 4000L, pi);
+                  } catch (Exception ignored) {}
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (!ApnaCallConfig.isReady(this)) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  createQuietChannel();
+                  Intent openIntent = getPackageManager().getLaunchIntentForPackage(getPackageName());
+                  int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
+                  PendingIntent pi = openIntent != null ? PendingIntent.getActivity(this, 9940, openIntent, piFlags) : null;
+
+                  String role = ApnaCallConfig.getRole(this);
+                  String label = "vendor".equals(role) ? "Shop Orders 24/7 Active" : "delivery".equals(role) ? "Delivery Alerts 24/7 Active" : "Admin HQ KYC & Order Alerts Active";
+
+                  Notification notif = new NotificationCompat.Builder(this, CHANNEL_ID)
+                      .setSmallIcon(android.R.drawable.ic_popup_reminder)
+                      .setContentTitle("ApnaBazar 24/7 Ready")
+                      .setContentText(label)
+                      .setPriority(NotificationCompat.PRIORITY_MIN)
+                      .setOngoing(true)
+                      .setSilent(true)
+                      .setContentIntent(pi)
+                      .build();
+
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(NOTIF_ID, notif, 1);
+                  } else {
+                      startForeground(NOTIF_ID, notif);
+                  }
+
+                  startPolling();
+                  return START_STICKY;
+              }
+
+              private void createQuietChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "ApnaBazar 24/7 Background Service", NotificationManager.IMPORTANCE_MIN);
+                      ch.setShowBadge(false);
+                      ch.setSound(null, null);
+                      NotificationManager nm = getSystemService(NotificationManager.class);
+                      if (nm != null) nm.createNotificationChannel(ch);
+                  }
+              }
+
+              private void startPolling() {
+                  if (scheduler != null && !scheduler.isShutdown()) return;
+                  scheduler = Executors.newSingleThreadScheduledExecutor();
+                  scheduler.scheduleWithFixedDelay(this::pollOnce, 3, 15, TimeUnit.SECONDS);
+              }
+
+              private void pollOnce() {
+                  if (!ApnaCallConfig.isReady(this) || IncomingCallService.isRinging) return;
+                  String role = ApnaCallConfig.getRole(this);
+                  try {
+                      if ("vendor".equals(role)) pollVendor();
+                      else if ("delivery".equals(role)) pollDelivery();
+                      else if ("admin".equals(role)) pollAdmin();
+                  } catch (Exception ignored) {}
+              }
+
+              private void pollVendor() {
+                  JSONArray arr = ApnaCallConfig.fetchJsonArray(this, "/vendor/orders", false);
+                  if (arr == null) return;
+                  for (int i = 0; i < arr.length(); i++) {
+                      JSONObject o = arr.optJSONObject(i);
+                      if (o == null || !"placed".equalsIgnoreCase(o.optString("status", ""))) continue;
+                      String id = o.optString("id", ""), key = "vo_" + id;
+                      if (id.isEmpty() || ApnaCallConfig.isSkipped(this, key)) continue;
+                      String shortId = "AB-" + id.substring(0, Math.min(6, id.length())).toUpperCase();
+                      String total = String.valueOf(Math.round(o.optDouble("total", 0)));
+                      String details = "Customer: " + o.optString("customer_name", "Customer")
+                          + "\nPhone: " + o.optString("customer_phone", "-")
+                          + "\nAddress: " + o.optString("address", "Baghpat")
+                          + "\nPayment: " + o.optString("payment_method", "COD").toUpperCase();
+                      IncomingCallService.startCall(this, key, id, "order", shortId + " · ₹" + total, "INCOMING SHOP ORDER", details, false);
+                      return;
+                  }
+              }
+
+              private void pollDelivery() {
+                  JSONArray arr = ApnaCallConfig.fetchJsonArray(this, "/delivery/available", false);
+                  if (arr == null) return;
+                  for (int i = 0; i < arr.length(); i++) {
+                      JSONObject o = arr.optJSONObject(i);
+                      if (o == null) continue;
+                      String id = o.optString("id", ""), key = "do_" + id;
+                      if (id.isEmpty() || ApnaCallConfig.isSkipped(this, key)) continue;
+                      String shortId = "AB-" + id.substring(0, Math.min(6, id.length())).toUpperCase();
+                      int fee = o.optDouble("delivery_fee", 0) > 0 ? (int) Math.round(o.optDouble("delivery_fee", 30)) : 30;
+                      String details = "Order: " + shortId
+                          + "\nDelivery Pay: ₹" + fee
+                          + "\nOrder Total: ₹" + Math.round(o.optDouble("total", 0))
+                          + "\nDrop: " + o.optString("address", "Baghpat");
+                      IncomingCallService.startCall(this, key, id, "delivery", "₹" + fee + " Delivery Pay", "INCOMING DELIVERY", details, false);
+                      return;
+                  }
+              }
+
+              private void pollAdmin() {
+                  JSONArray vendors = ApnaCallConfig.fetchJsonArray(this, "/admin/vendors", false);
+                  if (vendors != null) {
+                      for (int i = 0; i < vendors.length(); i++) {
+                          JSONObject v = vendors.optJSONObject(i);
+                          if (v == null || !"pending".equalsIgnoreCase(v.optString("status", "pending"))) continue;
+                          String id = v.optString("id", ""), key = "av_" + id;
+                          if (id.isEmpty() || ApnaCallConfig.isSkipped(this, key)) continue;
+                          String details = "Shop: " + v.optString("shop_name", "New Shop")
+                              + "\nOwner: " + v.optString("owner_name", "-")
+                              + "\nPhone: " + v.optString("owner_phone", v.optString("phone", "-"))
+                              + "\nAddress: " + v.optString("address", "Baghpat");
+                          IncomingCallService.startCall(this, key, id, "vendor_kyc", v.optString("shop_name", "New Shop KYC"), "NEW VENDOR KYC ALERT", details, false);
+                          return;
+                      }
+                  }
+                  JSONArray riders = ApnaCallConfig.fetchJsonArray(this, "/admin/delivery", false);
+                  if (riders != null) {
+                      for (int i = 0; i < riders.length(); i++) {
+                          JSONObject r = riders.optJSONObject(i);
+                          if (r == null || !"pending".equalsIgnoreCase(r.optString("kyc_status", "pending"))) continue;
+                          String id = r.optString("id", ""), key = "ar_" + id;
+                          if (id.isEmpty() || ApnaCallConfig.isSkipped(this, key)) continue;
+                          String details = "Rider: " + r.optString("name", "Delivery Partner")
+                              + "\nPhone: " + r.optString("phone", "-")
+                              + "\nVehicle: " + r.optString("vehicle_number", "Not added")
+                              + "\nKYC waiting for approval";
+                          IncomingCallService.startCall(this, key, id, "rider_kyc", r.optString("name", "New Rider KYC"), "NEW RIDER KYC ALERT", details, false);
+                          return;
+                      }
+                  }
+                  JSONArray orders = ApnaCallConfig.fetchJsonArray(this, "/admin/orders", false);
+                  if (orders != null) {
+                      for (int i = 0; i < orders.length(); i++) {
+                          JSONObject o = orders.optJSONObject(i);
+                          if (o == null) continue;
+                          String st = o.optString("status", "").toLowerCase();
+                          if (!"returning_to_shop".equals(st) && !"failed_delivery".equals(st)) continue;
+                          String id = o.optString("id", ""), key = "ax_" + id;
+                          if (id.isEmpty() || ApnaCallConfig.isSkipped(this, key)) continue;
+                          String shortId = "AB-" + id.substring(0, Math.min(6, id.length())).toUpperCase();
+                          String details = "Customer: " + o.optString("customer_name", "-")
+                              + "\nReason: " + o.optString("delivery_fail_reason", "Delivery failed")
+                              + "\nAddress: " + o.optString("address", "Baghpat");
+                          IncomingCallService.startCall(this, key, id, "rto", shortId + " · URGENT RTO", "URGENT RTO ALERT", details, false);
+                          return;
+                      }
+                  }
+              }
+
+              @Override
+              public void onTaskRemoved(Intent rootIntent) {
+                  scheduleWatchdog(this);
+                  super.onTaskRemoved(rootIntent);
+              }
+
+              @Override
+              public void onDestroy() {
+                  if (scheduler != null) scheduler.shutdownNow();
+                  if (ApnaCallConfig.isReady(this)) scheduleWatchdog(this);
+                  super.onDestroy();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) { return null; }
+          }'''
+              java_files['BootReceiver.java'] = r'''package com.apnabazar.callalerts;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+
+          public class BootReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context context, Intent intent) {
+                  if (intent == null || intent.getAction() == null) return;
+                  if (ApnaCallConfig.isReady(context)) {
+                      ApnaKeepAliveService.start(context);
+                  }
+              }
+          }'''
+              java_files['ServiceRestartReceiver.java'] = r'''package com.apnabazar.callalerts;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+
+          public class ServiceRestartReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context context, Intent intent) {
+                  if (ApnaCallConfig.isReady(context)) {
+                      ApnaKeepAliveService.start(context);
+                  }
+              }
+          }'''
+              java_files['ApnaCallBridge.java'] = r'''package com.apnabazar.callalerts;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.webkit.JavascriptInterface;
+
+          public class ApnaCallBridge {
+              private final Activity activity;
+              private final String defaultRole;
+              private final String appName;
+
+              public ApnaCallBridge(Activity activity, String defaultRole, String appName) {
+                  this.activity = activity;
+                  this.defaultRole = defaultRole;
+                  this.appName = appName;
+              }
+
+              @JavascriptInterface
+              public void saveConfig(String apiBase, String sbUrl, String sbKey, String token, String refresh, String role) {
+                  String r = (role == null || role.isEmpty()) ? defaultRole : role;
+                  ApnaCallConfig.saveConfig(activity, apiBase, sbUrl, sbKey, token, refresh, r);
+                  ApnaKeepAliveService.start(activity);
+              }
+
+              @JavascriptInterface
+              public void clearConfig() {
+                  ApnaCallConfig.clearConfig(activity);
+                  IncomingCallService.stopCall(activity);
+                  ApnaKeepAliveService.stop(activity);
+              }
+
+              @JavascriptInterface
+              public String consumePendingAction() {
+                  return ApnaCallConfig.consumePendingAction(activity);
+              }
+
+              @JavascriptInterface
+              public void testNativeCall(String role) {
+                  String r = (role == null || role.isEmpty()) ? defaultRole : role.toLowerCase();
+                  if ("admin".equals(r)) {
+                      IncomingCallService.startCall(activity, "test_admin", "DEMO99", "rider_kyc", "Demo Rider · UP17 AB 0786", "NEW RIDER KYC ALERT", "Rider: Demo Partner\nPhone: 9876543210\nBike: UP17 AB 0786\nAadhaar Front + Back uploaded", true);
+                  } else if ("delivery".equals(r)) {
+                      IncomingCallService.startCall(activity, "test_dlv", "DEMO99", "delivery", "₹45 Delivery Pay", "INCOMING DELIVERY", "Order: AB-DEMO99\nPickup: Demo Kirana, Baghpat\nDrop: SP Office Road, Baghpat\nCOD: ₹320", true);
+                  } else {
+                      IncomingCallService.startCall(activity, "test_ven", "DEMO99", "order", "AB-DEMO99 · ₹249", "INCOMING SHOP ORDER", "Customer: Demo Customer\nPhone: 9876543210\nAddress: SP Office Road, Baghpat\n2x Fresh Milk · 1x Atta 5kg", true);
+                  }
+              }
+
+              @JavascriptInterface
+              public void request24x7Permissions() {
+                  activity.runOnUiThread(() -> {
+                      Intent i = new Intent(activity, PermissionGateActivity.class);
+                      i.putExtra(PermissionGateActivity.EXTRA_ROLE, defaultRole);
+                      i.putExtra(PermissionGateActivity.EXTRA_APP_NAME, appName);
+                      i.putExtra(PermissionGateActivity.EXTRA_FORCE_SHOW, true);
+                      activity.startActivity(i);
+                  });
+              }
+          }'''
+              if has_cap_fcm:
+                  java_files['ApnaFirebaseMessagingService.java'] = r'''package com.apnabazar.callalerts;
+
+          import androidx.annotation.NonNull;
+          import com.capacitorjs.plugins.pushnotifications.MessagingService;
+          import com.google.firebase.messaging.RemoteMessage;
+          import java.util.Map;
+
+          public class ApnaFirebaseMessagingService extends MessagingService {
+              @Override
+              public void onMessageReceived(@NonNull RemoteMessage remoteMessage) {
+                  super.onMessageReceived(remoteMessage);
+                  Map<String, String> data = remoteMessage.getData();
+                  if (data == null || data.isEmpty()) return;
+                  String callType = data.get("call_alert");
+                  String kind = data.get("kind");
+                  if (!"1".equals(callType) && !"true".equalsIgnoreCase(callType) && kind == null) return;
+
+                  String id = data.containsKey("order_id") ? data.get("order_id") : data.get("id");
+                  String key = (kind != null ? kind : "fcm") + "_" + (id != null ? id : String.valueOf(System.currentTimeMillis()));
+                  String title = data.containsKey("title") ? data.get("title") : "New ApnaBazar Alert";
+                  String subtitle = data.containsKey("subtitle") ? data.get("subtitle") : "INCOMING ALERT";
+                  String details = data.containsKey("details") ? data.get("details") : data.get("body");
+                  IncomingCallService.startCall(getApplicationContext(), key, id != null ? id : "", kind != null ? kind : "order", title, subtitle, details != null ? details : "", false);
+              }
+          }'''
+              for fname, code in java_files.items():
+                  with open(os.path.join(call_dir, fname), "w", encoding="utf-8") as f:
+                      f.write(code.strip() + "\n")
+              print(f"Generated {len(java_files)} native 24/7 classes in {call_dir}")
+
+          # 3. Update MainActivity.java (ApnaVoice + Pre-Login PermissionGate + ApnaCallBridge)
+          main_acts = glob.glob("android/app/src/main/java/**/MainActivity.java", recursive=True)
+          assert main_acts, "MainActivity.java not found"
+          main_act = main_acts[0]
+          with open(main_act, "r", encoding="utf-8") as f:
+              pkg_line = next((ln.strip() for ln in f if ln.strip().startswith("package ")), "")
+
+          if is_call_app:
+              call_imports = '''
+          import com.apnabazar.callalerts.ApnaCallBridge;
+          import com.apnabazar.callalerts.ApnaCallConfig;
+          import com.apnabazar.callalerts.ApnaKeepAliveService;
+          import com.apnabazar.callalerts.PermissionGateActivity;'''
+              call_bridge_attach = f'getBridge().getWebView().addJavascriptInterface(new ApnaCallBridge(this, "{slug}", "{app_name}"), "ApnaCallBridge");'
+              call_on_create = '''
+                  if (ApnaCallConfig.isReady(this)) {
+                      ApnaKeepAliveService.start(this);
+                  }
+                  forwardCallIntent(getIntent());'''
+              call_on_resume = f'''
+              @Override
+              public void onResume() {{
+                  super.onResume();
+                  if (!PermissionGateActivity.allMandatoryGranted(this, "{slug}")) {{
+                      Intent gate = new Intent(this, PermissionGateActivity.class);
+                      gate.putExtra(PermissionGateActivity.EXTRA_ROLE, "{slug}");
+                      gate.putExtra(PermissionGateActivity.EXTRA_APP_NAME, "{app_name}");
+                      gate.putExtra(PermissionGateActivity.EXTRA_FORCE_SHOW, false);
+                      startActivity(gate);
+                  }}
+              }}
+
+              @Override
+              protected void onNewIntent(Intent intent) {{
+                  super.onNewIntent(intent);
+                  setIntent(intent);
+                  forwardCallIntent(intent);
+              }}
+
+              private void forwardCallIntent(Intent intent) {{
+                  if (intent == null) return;
+                  String action = intent.getStringExtra("ab_call_action");
+                  String id = intent.getStringExtra("ab_call_id");
+                  String kind = intent.getStringExtra("ab_call_kind");
+                  if (action == null || id == null || id.isEmpty()) return;
+                  intent.removeExtra("ab_call_action");
+                  final String js = "window.__onNativeCallAction && window.__onNativeCallAction(" + JSONObject.quote(action) + "," + JSONObject.quote(id) + "," + JSONObject.quote(kind != null ? kind : "order") + ");";
+                  new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> evalJs(js), 700);
+              }}'''
+          else:
+              call_imports = ""
+              call_bridge_attach = ""
+              call_on_create = '''
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      if (ContextCompat.checkSelfPermission(this, "android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                          ActivityCompat.requestPermissions(this, new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_NOTIF);
+                      }
+                  }'''
+              call_on_resume = ""
+
+          main_java = f'''{pkg_line}
           import android.Manifest;
           import android.content.Intent;
           import android.content.pm.PackageManager;
@@ -133,104 +1797,104 @@ jobs:
           import androidx.annotation.NonNull;
           import androidx.core.app.ActivityCompat;
           import androidx.core.content.ContextCompat;
-          import com.getcapacitor.BridgeActivity;
+          import com.getcapacitor.BridgeActivity;{call_imports}
           import java.util.ArrayList;
           import org.json.JSONObject;
 
-          public class MainActivity extends BridgeActivity {
+          public class MainActivity extends BridgeActivity {{
               private static final int REQ_NOTIF = 101;
               private static final int REQ_MIC = 102;
               private static final int REQ_VOICE_INTENT = 202;
               private String pendingVoiceLang = "hi-IN";
 
               @Override
-              public void onCreate(Bundle savedInstanceState) {
+              public void onCreate(Bundle savedInstanceState) {{
                   super.onCreate(savedInstanceState);
-                  if (getBridge() != null && getBridge().getWebView() != null) {
+                  if (getBridge() != null && getBridge().getWebView() != null) {{
                       getBridge().getWebView().addJavascriptInterface(new VoiceBridge(), "ApnaVoice");
+                      {call_bridge_attach}
                       getBridge().getWebView().reload();
-                  }
-                  if (Build.VERSION.SDK_INT >= 33) {
-                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                          ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
-                      }
-                  }
-              }
+                  }}{call_on_create}
+              }}{call_on_resume}
 
-              private void evalJs(final String js) {
-                  runOnUiThread(() -> {
-                      if (getBridge() != null && getBridge().getWebView() != null) {
+              private void evalJs(final String js) {{
+                  runOnUiThread(() -> {{
+                      if (getBridge() != null && getBridge().getWebView() != null) {{
                           getBridge().getWebView().evaluateJavascript(js, null);
-                      }
-                  });
-              }
+                      }}
+                  }});
+              }}
 
-              private void launchNativeSpeech(String lang) {
-                  runOnUiThread(() -> {
-                      try {
+              private void launchNativeSpeech(String lang) {{
+                  runOnUiThread(() -> {{
+                      try {{
                           Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
                           intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
                           intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, (lang != null && !lang.isEmpty()) ? lang : "hi-IN");
                           intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "ApnaBazar Voice Search...");
                           startActivityForResult(intent, REQ_VOICE_INTENT);
-                      } catch (Exception e) {
+                      }} catch (Exception e) {{
                           evalJs("window.__onApnaVoiceErr && window.__onApnaVoiceErr('unsupported')");
-                      }
-                  });
-              }
+                      }}
+                  }});
+              }}
 
               @Override
-              public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+              public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {{
                   super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-                  if (requestCode == REQ_MIC) {
-                      if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                  if (requestCode == REQ_MIC) {{
+                      if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {{
                           launchNativeSpeech(pendingVoiceLang);
-                      } else {
+                      }} else {{
                           evalJs("window.__onApnaVoiceErr && window.__onApnaVoiceErr('denied')");
-                      }
-                  }
-              }
+                      }}
+                  }}
+              }}
 
               @Override
-              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {{
                   super.onActivityResult(requestCode, resultCode, data);
-                  if (requestCode == REQ_VOICE_INTENT) {
-                      if (resultCode == RESULT_OK && data != null) {
+                  if (requestCode == REQ_VOICE_INTENT) {{
+                      if (resultCode == RESULT_OK && data != null) {{
                           ArrayList<String> results = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
-                          if (results != null && !results.isEmpty()) {
+                          if (results != null && !results.isEmpty()) {{
                               String spoken = results.get(0);
                               evalJs("window.__onApnaVoice && window.__onApnaVoice(" + JSONObject.quote(spoken) + ")");
                               return;
-                          }
-                      }
+                          }}
+                      }}
                       evalJs("window.__onApnaVoiceErr && window.__onApnaVoiceErr('cancel')");
-                  }
-              }
+                  }}
+              }}
 
-              class VoiceBridge {
+              class VoiceBridge {{
                   @JavascriptInterface
-                  public void start(String lang) {
+                  public void start(String lang) {{
                       pendingVoiceLang = (lang != null && !lang.isEmpty()) ? lang : "hi-IN";
-                      runOnUiThread(() -> {
-                          if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                              ActivityCompat.requestPermissions(MainActivity.this, new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
-                          } else {
+                      runOnUiThread(() -> {{
+                          if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {{
+                              ActivityCompat.requestPermissions(MainActivity.this, new String[]{{Manifest.permission.RECORD_AUDIO}}, REQ_MIC);
+                          }} else {{
                               launchNativeSpeech(pendingVoiceLang);
-                          }
-                      });
-                  }
+                          }}
+                      }});
+                  }}
 
                   @JavascriptInterface
-                  public void openAppSettings() {
-                      runOnUiThread(() -> {
+                  public void openAppSettings() {{
+                      runOnUiThread(() -> {{
                           Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
                           intent.setData(Uri.fromParts("package", getPackageName(), null));
                           startActivity(intent);
-                      });
-                  }
-              }
-          }
-          JAVAEOF
+                      }});
+                  }}
+              }}
+          }}
+          '''
+          with open(main_act, "w", encoding="utf-8") as f:
+              f.write(main_java)
+          print("Updated MainActivity:", main_act)
+          PYEOF
 
       - name: Sync Capacitor Android
         run: npx cap sync android
