@@ -255,7 +255,20 @@ jobs:
                   return v;
               }
 
-              public static boolean refreshAccessToken(Context ctx) {
+              public static synchronized String getTokensJson(Context ctx) {
+                  try {
+                      String tk = getToken(ctx), rt = getRefresh(ctx);
+                      if (tk.isEmpty()) return "";
+                      JSONObject o = new JSONObject();
+                      o.put("token", tk);
+                      o.put("refresh", rt);
+                      return o.toString();
+                  } catch (Exception e) {
+                      return "";
+                  }
+              }
+
+              public static synchronized boolean refreshAccessToken(Context ctx) {
                   String sb = getSb(ctx), key = getSbKey(ctx), rt = getRefresh(ctx);
                   if (sb.isEmpty() || key.isEmpty() || rt.isEmpty()) return false;
                   HttpURLConnection conn = null;
@@ -314,14 +327,60 @@ jobs:
               }
 
               public static boolean sendApiAction(Context ctx, String method, String path, String jsonBody, boolean retried) {
+                  for (int attempt = 0; attempt < 2; attempt++) {
+                      HttpURLConnection conn = null;
+                      try {
+                          conn = (HttpURLConnection) new URL(getApi(ctx) + path).openConnection();
+                          try {
+                              conn.setRequestMethod(method);
+                          } catch (Exception protoEx) {
+                              conn.setRequestMethod("POST");
+                              conn.setRequestProperty("X-HTTP-Method-Override", method);
+                          }
+                          conn.setConnectTimeout(25000);
+                          conn.setReadTimeout(25000);
+                          conn.setRequestProperty("Authorization", "Bearer " + getToken(ctx));
+                          conn.setRequestProperty("Content-Type", "application/json");
+                          if (jsonBody != null) {
+                              conn.setDoOutput(true);
+                              try (OutputStream os = conn.getOutputStream()) {
+                                  os.write(jsonBody.getBytes(StandardCharsets.UTF_8));
+                              }
+                          }
+                          int code = conn.getResponseCode();
+                          if (code == 401 && !retried) {
+                              conn.disconnect();
+                              if (refreshAccessToken(ctx)) return sendApiAction(ctx, method, path, jsonBody, true);
+                              return false;
+                          }
+                          if (code >= 200 && code < 300) return true;
+                          if (code < 500) return false;
+                      } catch (Exception ignored) {
+                      } finally {
+                          if (conn != null) conn.disconnect();
+                      }
+                  }
+                  return false;
+              }
+
+              public static boolean patchSupabase(Context ctx, String query, String jsonBody, boolean retried) {
+                  String sb = getSb(ctx), key = getSbKey(ctx);
+                  if (sb.isEmpty() || key.isEmpty()) return false;
                   HttpURLConnection conn = null;
                   try {
-                      conn = (HttpURLConnection) new URL(getApi(ctx) + path).openConnection();
-                      conn.setRequestMethod(method);
-                      conn.setConnectTimeout(10000);
-                      conn.setReadTimeout(10000);
-                      conn.setRequestProperty("Authorization", "Bearer " + getToken(ctx));
+                      conn = (HttpURLConnection) new URL(sb + "/rest/v1/" + query).openConnection();
+                      try {
+                          conn.setRequestMethod("PATCH");
+                      } catch (Exception protoEx) {
+                          conn.setRequestMethod("POST");
+                          conn.setRequestProperty("X-HTTP-Method-Override", "PATCH");
+                      }
+                      conn.setConnectTimeout(15000);
+                      conn.setReadTimeout(15000);
+                      conn.setRequestProperty("apikey", key);
+                      conn.setRequestProperty("Authorization", "Bearer " + (getToken(ctx).isEmpty() ? key : getToken(ctx)));
                       conn.setRequestProperty("Content-Type", "application/json");
+                      conn.setRequestProperty("Prefer", "return=minimal");
                       if (jsonBody != null) {
                           conn.setDoOutput(true);
                           try (OutputStream os = conn.getOutputStream()) {
@@ -331,7 +390,7 @@ jobs:
                       int code = conn.getResponseCode();
                       if (code == 401 && !retried) {
                           conn.disconnect();
-                          if (refreshAccessToken(ctx)) return sendApiAction(ctx, method, path, jsonBody, true);
+                          if (refreshAccessToken(ctx)) return patchSupabase(ctx, query, jsonBody, true);
                           return false;
                       }
                       return code >= 200 && code < 300;
@@ -831,6 +890,7 @@ jobs:
           import android.media.AudioManager;
           import android.media.MediaPlayer;
           import android.media.RingtoneManager;
+          import android.media.ToneGenerator;
           import android.net.Uri;
           import android.os.Build;
           import android.os.IBinder;
@@ -851,6 +911,7 @@ jobs:
               public static volatile String activeKey = "";
 
               private MediaPlayer mediaPlayer;
+              private ToneGenerator fallbackTone;
               private Vibrator vibrator;
               private PowerManager.WakeLock wakeLock;
 
@@ -1037,7 +1098,12 @@ jobs:
                       mediaPlayer.setVolume(1.0f, 1.0f);
                       mediaPlayer.prepare();
                       mediaPlayer.start();
-                  } catch (Exception ignored) {}
+                  } catch (Exception e) {
+                      try {
+                          fallbackTone = new ToneGenerator(AudioManager.STREAM_ALARM, 100);
+                          fallbackTone.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 6000);
+                      } catch (Exception ignored) {}
+                  }
               }
 
               @SuppressWarnings("deprecation")
@@ -1062,6 +1128,13 @@ jobs:
                           mediaPlayer.reset();
                           mediaPlayer.release();
                           mediaPlayer = null;
+                      }
+                  } catch (Exception ignored) {}
+                  try {
+                      if (fallbackTone != null) {
+                          fallbackTone.stopTone();
+                          fallbackTone.release();
+                          fallbackTone = null;
                       }
                   } catch (Exception ignored) {}
               }
@@ -1450,11 +1523,23 @@ jobs:
                       return;
                   }
 
+                  if (timerView != null) {
+                      timerView.setText("⏳ ...");
+                  }
                   final Context appCtx = getApplicationContext();
                   final String fAction = action, fId = itemId, fKind = kind;
                   Executors.newSingleThreadExecutor().execute(() -> {
                       String nextAction = fAction;
-                      if ("delivery".equals(fKind) && "accept".equals(fAction)) {
+                      if ("order".equals(fKind) && ("accept".equals(fAction) || "reject".equals(fAction))) {
+                          String st = "accept".equals(fAction) ? "accepted" : "rejected";
+                          String body = ApnaCallConfig.jsonKV("status", st);
+                          boolean ok = ApnaCallConfig.sendApiAction(appCtx, "PATCH", "/orders/" + fId + "/status", body, false);
+                          if (!ok) {
+                              ok = ApnaCallConfig.patchSupabase(appCtx, "orders?id=eq." + fId, body, false);
+                          }
+                          nextAction = ok ? ("accept".equals(fAction) ? "refresh_accepted" : "refresh_rejected") : fAction;
+                          ApnaCallConfig.savePendingAction(appCtx, nextAction, fId, fKind);
+                      } else if ("delivery".equals(fKind) && "accept".equals(fAction)) {
                           boolean ok = ApnaCallConfig.sendApiAction(appCtx, "POST", "/delivery/" + fId + "/pickup", "{}", false);
                           nextAction = ok ? "open_active" : "accept";
                           ApnaCallConfig.savePendingAction(appCtx, nextAction, fId, fKind);
@@ -1923,6 +2008,11 @@ jobs:
               }
 
               @JavascriptInterface
+              public String getLatestTokens() {
+                  return ApnaCallConfig.getTokensJson(activity);
+              }
+
+              @JavascriptInterface
               public void testNativeCall(String role) {
                   String r = (role == null || role.isEmpty()) ? defaultRole : role.toLowerCase();
                   if ("admin".equals(r)) {
@@ -1981,6 +2071,13 @@ jobs:
                       gate.putExtra(PermissionGateActivity.EXTRA_APP_NAME, "{app_name}");
                       gate.putExtra(PermissionGateActivity.EXTRA_FORCE_SHOW, false);
                       startActivity(gate);
+                      return;
+                  }}
+                  String tk = ApnaCallConfig.getToken(this);
+                  String rt = ApnaCallConfig.getRefresh(this);
+                  if (!tk.isEmpty()) {{
+                      final String syncJs = "window.__syncNativeTokens && window.__syncNativeTokens(" + JSONObject.quote(tk) + "," + JSONObject.quote(rt) + ");";
+                      new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> evalJs(syncJs), 350);
                   }}
               }}
 
@@ -1999,7 +2096,9 @@ jobs:
                   if (action == null || id == null || id.isEmpty()) return;
                   intent.removeExtra("ab_call_action");
                   final String js = "window.__onNativeCallAction && window.__onNativeCallAction(" + JSONObject.quote(action) + "," + JSONObject.quote(id) + "," + JSONObject.quote(kind != null ? kind : "order") + ");";
-                  new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> evalJs(js), 700);
+                  android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+                  h.postDelayed(() -> evalJs(js), 500);
+                  h.postDelayed(() -> evalJs(js), 1800);
               }}'''
           else:
               call_imports = ""
@@ -2019,9 +2118,16 @@ jobs:
           import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
+          import android.media.AudioManager;
+          import android.media.ToneGenerator;
+          import android.os.VibrationEffect;
+          import android.os.Vibrator;
           import android.provider.Settings;
           import android.speech.RecognizerIntent;
+          import android.view.View;
           import android.webkit.JavascriptInterface;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
           import androidx.annotation.NonNull;
           import androidx.core.app.ActivityCompat;
           import androidx.core.content.ContextCompat;
@@ -2039,9 +2145,17 @@ jobs:
               public void onCreate(Bundle savedInstanceState) {{
                   super.onCreate(savedInstanceState);
                   if (getBridge() != null && getBridge().getWebView() != null) {{
-                      getBridge().getWebView().addJavascriptInterface(new VoiceBridge(), "ApnaVoice");
+                      WebView wv = getBridge().getWebView();
+                      WebSettings ws = wv.getSettings();
+                      ws.setMediaPlaybackRequiresUserGesture(false);
+                      ws.setDomStorageEnabled(true);
+                      ws.setDatabaseEnabled(true);
+                      ws.setCacheMode(WebSettings.LOAD_DEFAULT);
+                      wv.setOverScrollMode(View.OVER_SCROLL_NEVER);
+                      wv.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+                      wv.addJavascriptInterface(new VoiceBridge(), "ApnaVoice");
                       {call_bridge_attach}
-                      getBridge().getWebView().reload();
+                      wv.reload();
                   }}{call_on_create}
               }}{call_on_resume}
 
@@ -2115,6 +2229,32 @@ jobs:
                           intent.setData(Uri.fromParts("package", getPackageName(), null));
                           startActivity(intent);
                       }});
+                  }}
+
+                  @JavascriptInterface
+                  @SuppressWarnings("deprecation")
+                  public void playBeep() {{
+                      try {{
+                          Vibrator v = (Vibrator) getSystemService(android.content.Context.VIBRATOR_SERVICE);
+                          if (v != null && v.hasVibrator()) {{
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+                                  v.vibrate(VibrationEffect.createOneShot(260, VibrationEffect.DEFAULT_AMPLITUDE));
+                              }} else {{
+                                  v.vibrate(260);
+                              }}
+                          }}
+                      }} catch (Exception ignored) {{}}
+                      new Thread(() -> {{
+                          ToneGenerator tg = null;
+                          try {{
+                              tg = new ToneGenerator(AudioManager.STREAM_NOTIFICATION, 100);
+                              tg.startTone(ToneGenerator.TONE_PROP_BEEP2, 320);
+                              Thread.sleep(380);
+                          }} catch (Exception ignored) {{
+                          }} finally {{
+                              if (tg != null) try {{ tg.release(); }} catch (Exception ignored) {{}}
+                          }}
+                      }}).start();
                   }}
               }}
           }}
