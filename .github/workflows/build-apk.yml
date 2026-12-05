@@ -181,15 +181,48 @@ jobs:
                   return ctx.getApplicationContext().getSharedPreferences(PREF, Context.MODE_PRIVATE);
               }
 
-              public static void saveConfig(Context ctx, String apiBase, String sbUrl, String sbKey, String token, String refresh, String role) {
+              private static String extractJwtSub(String jwt) {
+                  try {
+                      if (jwt == null) return "";
+                      String[] parts = jwt.trim().split("\\.");
+                      if (parts.length < 2) return "";
+                      byte[] dec = android.util.Base64.decode(parts[1], android.util.Base64.URL_SAFE | android.util.Base64.NO_PADDING | android.util.Base64.NO_WRAP);
+                      return new JSONObject(new String(dec, StandardCharsets.UTF_8)).optString("sub", "");
+                  } catch (Exception e) {
+                      return "";
+                  }
+              }
+
+              public static void clearShopCache(Context ctx) {
                   prefs(ctx).edit()
+                      .remove("shop_id")
+                      .remove("shop_lat")
+                      .remove("shop_lng")
+                      .remove("shop_name")
+                      .remove("shop_fetched_at")
+                      .apply();
+              }
+
+              public static void saveConfig(Context ctx, String apiBase, String sbUrl, String sbKey, String token, String refresh, String role) {
+                  String newTk = token == null ? "" : token.trim();
+                  String newRole = role == null ? "" : role.trim().toLowerCase();
+                  String prevSub = extractJwtSub(getToken(ctx));
+                  String newSub = extractJwtSub(newTk);
+                  String prevRole = getRole(ctx);
+                  boolean accountChanged = (!prevRole.isEmpty() && !prevRole.equals(newRole))
+                      || (!prevSub.isEmpty() && !newSub.isEmpty() && !prevSub.equals(newSub));
+                  SharedPreferences.Editor ed = prefs(ctx).edit()
                       .putString("api", apiBase == null ? "" : apiBase.trim())
                       .putString("sb", sbUrl == null ? "" : sbUrl.trim())
                       .putString("key", sbKey == null ? "" : sbKey.trim())
-                      .putString("token", token == null ? "" : token.trim())
+                      .putString("token", newTk)
                       .putString("refresh", refresh == null ? "" : refresh.trim())
-                      .putString("role", role == null ? "" : role.trim().toLowerCase())
-                      .apply();
+                      .putString("role", newRole)
+                      .putLong("shop_fetched_at", 0L);
+                  if (accountChanged) {
+                      ed.remove("shop_id").remove("shop_lat").remove("shop_lng").remove("shop_name");
+                  }
+                  ed.apply();
               }
 
               public static void clearConfig(Context ctx) {
@@ -198,6 +231,11 @@ jobs:
                       .remove("refresh")
                       .remove("role")
                       .remove("pending_action")
+                      .remove("shop_id")
+                      .remove("shop_lat")
+                      .remove("shop_lng")
+                      .remove("shop_name")
+                      .remove("shop_fetched_at")
                       .apply();
               }
 
@@ -402,13 +440,29 @@ jobs:
               }
 
               public static void saveShopLoc(Context ctx, double lat, double lng, String name) {
+                  saveShopLoc(ctx, getShopId(ctx), lat, lng, name);
+              }
+
+              public static void saveShopLoc(Context ctx, String shopId, double lat, double lng, String name) {
                   if (Math.abs(lat) > 1 && Math.abs(lng) > 1) {
-                      prefs(ctx).edit()
+                      SharedPreferences.Editor ed = prefs(ctx).edit()
                           .putString("shop_lat", String.valueOf(lat))
                           .putString("shop_lng", String.valueOf(lng))
-                          .putString("shop_name", name == null ? "Your Shop" : name)
-                          .apply();
+                          .putString("shop_name", (name == null || name.trim().isEmpty()) ? "Your Shop" : name.trim())
+                          .putLong("shop_fetched_at", System.currentTimeMillis());
+                      if (shopId != null && !shopId.trim().isEmpty()) {
+                          ed.putString("shop_id", shopId.trim());
+                      }
+                      ed.apply();
                   }
+              }
+
+              public static String getShopId(Context ctx) {
+                  return prefs(ctx).getString("shop_id", "");
+              }
+
+              public static long getShopFetchedAt(Context ctx) {
+                  return prefs(ctx).getLong("shop_fetched_at", 0L);
               }
 
               public static double getShopLat(Context ctx) {
@@ -449,6 +503,10 @@ jobs:
               }
 
               public static JSONArray fetchSupabaseArray(Context ctx, String query) {
+                  return fetchSupabaseArray(ctx, query, false);
+              }
+
+              public static JSONArray fetchSupabaseArray(Context ctx, String query, boolean retried) {
                   String sb = getSb(ctx), key = getSbKey(ctx);
                   if (sb.isEmpty() || key.isEmpty()) return null;
                   HttpURLConnection conn = null;
@@ -460,7 +518,13 @@ jobs:
                       conn.setRequestProperty("apikey", key);
                       conn.setRequestProperty("Authorization", "Bearer " + (getToken(ctx).isEmpty() ? key : getToken(ctx)));
                       conn.setRequestProperty("Content-Type", "application/json");
-                      if (conn.getResponseCode() >= 200 && conn.getResponseCode() < 300) {
+                      int code = conn.getResponseCode();
+                      if (code == 401 && !retried) {
+                          conn.disconnect();
+                          if (refreshAccessToken(ctx)) return fetchSupabaseArray(ctx, query, true);
+                          return null;
+                      }
+                      if (code >= 200 && code < 300) {
                           return new JSONArray(readStream(conn));
                       }
                   } catch (Exception ignored) {
@@ -1023,10 +1087,12 @@ jobs:
                   stopIntent.setAction(ACTION_STOP);
                   PendingIntent stopPI = PendingIntent.getService(this, 9943, stopIntent, piFlags);
 
+                  String notifBody = details.isEmpty() ? "Slide to accept or skip" : details;
                   Notification notif = new NotificationCompat.Builder(this, CHANNEL_ID)
                       .setSmallIcon(android.R.drawable.sym_call_incoming)
                       .setContentTitle(subtitle + " · " + title)
-                      .setContentText(details.isEmpty() ? "Slide to accept or skip" : details)
+                      .setContentText(notifBody)
+                      .setStyle(new NotificationCompat.BigTextStyle().bigText(notifBody))
                       .setPriority(NotificationCompat.PRIORITY_MAX)
                       .setCategory(NotificationCompat.CATEGORY_CALL)
                       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -1194,6 +1260,7 @@ jobs:
           import android.webkit.WebView;
           import android.widget.FrameLayout;
           import android.widget.LinearLayout;
+          import android.widget.ScrollView;
           import android.widget.TextView;
           import org.json.JSONObject;
           import java.util.concurrent.Executors;
@@ -1396,21 +1463,31 @@ jobs:
                       center.addView(titleTv);
                   }
 
+                  ScrollView detailsScroll = new ScrollView(this);
+                  GradientDrawable cardBg = new GradientDrawable();
+                  cardBg.setCornerRadius(dp(16));
+                  cardBg.setColor(Color.argb(145, 15, 23, 42));
+                  cardBg.setStroke(dp(1), Color.argb(60, 255, 255, 255));
+                  detailsScroll.setBackground(cardBg);
+                  detailsScroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+                  LinearLayout.LayoutParams dsLp = new LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT,
+                      showMap ? 0 : LinearLayout.LayoutParams.WRAP_CONTENT,
+                      showMap ? 1f : 0f
+                  );
+                  dsLp.topMargin = dp(10);
+                  dsLp.bottomMargin = dp(4);
+                  detailsScroll.setLayoutParams(dsLp);
+
                   TextView detailsTv = new TextView(this);
                   detailsTv.setText(details);
-                  detailsTv.setTextColor(Color.parseColor("#E2E8F0"));
+                  detailsTv.setTextColor(Color.parseColor("#F1F5F9"));
                   detailsTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
                   detailsTv.setLineSpacing(dp(3), 1f);
                   detailsTv.setPadding(dp(14), dp(11), dp(14), dp(11));
-                  GradientDrawable cardBg = new GradientDrawable();
-                  cardBg.setCornerRadius(dp(16));
-                  cardBg.setColor(Color.argb(135, 15, 23, 42));
-                  cardBg.setStroke(dp(1), Color.argb(55, 255, 255, 255));
-                  detailsTv.setBackground(cardBg);
-                  LinearLayout.LayoutParams dtLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-                  dtLp.topMargin = dp(10);
-                  detailsTv.setLayoutParams(dtLp);
-                  center.addView(detailsTv);
+                  detailsTv.setLayoutParams(new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+                  detailsScroll.addView(detailsTv);
+                  center.addView(detailsScroll);
                   root.addView(center);
 
                   LinearLayout actions = new LinearLayout(this);
@@ -1793,27 +1870,99 @@ jobs:
               private JSONArray cachedVendors = null;
               private long cachedVendorsAt = 0;
 
-              private double[] lookupOrderCustCoords(String orderId, JSONObject o) {
-                  double lat = o.optDouble("customer_lat", 0.0), lng = o.optDouble("customer_lng", 0.0);
-                  if (Math.abs(lat) > 1 && Math.abs(lng) > 1) return new double[]{lat, lng};
+              private static class OrderExtra {
+                  double custLat = 0.0, custLng = 0.0, total = 0.0;
+                  String vendorId = "", itemsText = "";
+              }
+
+              private String formatItemsArray(JSONArray items) {
+                  if (items == null || items.length() == 0) return "";
+                  StringBuilder sb = new StringBuilder();
+                  int shown = 0;
+                  for (int i = 0; i < items.length(); i++) {
+                      JSONObject it = items.optJSONObject(i);
+                      if (it == null) continue;
+                      if (it.has("available") && !it.optBoolean("available", true)) continue;
+                      String nm = it.optString("name", "").trim();
+                      String unit = it.optString("unit", "").trim();
+                      if (nm.isEmpty()) {
+                          JSONObject prod = it.optJSONObject("products");
+                          if (prod != null) {
+                              nm = prod.optString("name", "").trim();
+                              if (unit.isEmpty()) unit = prod.optString("unit", "").trim();
+                          }
+                      }
+                      if (nm.isEmpty()) nm = "Item";
+                      int qty = Math.max(1, it.optInt("qty", 1));
+                      double pr = it.optDouble("price", 0.0);
+                      long lineAmt = Math.round(pr * qty);
+                      if (shown > 0) sb.append("\n");
+                      sb.append("• ").append(qty).append("× ").append(nm);
+                      if (!unit.isEmpty()) sb.append(" (").append(unit).append(")");
+                      if (lineAmt > 0) sb.append(" — ₹").append(lineAmt);
+                      shown++;
+                  }
+                  return sb.toString();
+              }
+
+              private OrderExtra lookupOrderExtra(String orderId, JSONObject o) {
+                  OrderExtra ex = new OrderExtra();
+                  ex.custLat = o.optDouble("customer_lat", 0.0);
+                  ex.custLng = o.optDouble("customer_lng", 0.0);
+                  ex.total = o.optDouble("total", 0.0);
+                  ex.vendorId = o.optString("vendor_id", "").trim();
+                  JSONArray localItems = o.optJSONArray("items_snapshot");
+                  if (localItems == null || localItems.length() == 0) localItems = o.optJSONArray("items");
+                  ex.itemsText = formatItemsArray(localItems);
                   try {
-                      JSONArray rows = ApnaCallConfig.fetchSupabaseArray(this, "orders?id=eq." + orderId + "&select=customer_lat,customer_lng");
+                      JSONArray rows = ApnaCallConfig.fetchSupabaseArray(
+                          this,
+                          "orders?id=eq." + orderId + "&select=customer_lat,customer_lng,items_snapshot,total,vendor_id"
+                      );
                       if (rows != null && rows.length() > 0) {
                           JSONObject r = rows.optJSONObject(0);
                           if (r != null) {
-                              lat = r.optDouble("customer_lat", 0.0);
-                              lng = r.optDouble("customer_lng", 0.0);
+                              double rl = r.optDouble("customer_lat", 0.0), rg = r.optDouble("customer_lng", 0.0);
+                              if (Math.abs(rl) > 1 && Math.abs(rg) > 1) { ex.custLat = rl; ex.custLng = rg; }
+                              double rt = r.optDouble("total", 0.0);
+                              if (rt > 0) ex.total = rt;
+                              String rv = r.optString("vendor_id", "").trim();
+                              if (!rv.isEmpty()) ex.vendorId = rv;
+                              JSONArray snap = r.optJSONArray("items_snapshot");
+                              if (snap != null && snap.length() > 0) {
+                                  String fmt = formatItemsArray(snap);
+                                  if (!fmt.isEmpty()) ex.itemsText = fmt;
+                              }
                           }
                       }
                   } catch (Exception ignored) {}
-                  return new double[]{lat, lng};
+                  if (ex.itemsText.isEmpty()) {
+                      try {
+                          JSONArray ois = ApnaCallConfig.fetchSupabaseArray(
+                              this,
+                              "order_items?order_id=eq." + orderId + "&select=qty,price,products(name,unit)"
+                          );
+                          String fmt = formatItemsArray(ois);
+                          if (!fmt.isEmpty()) ex.itemsText = fmt;
+                      } catch (Exception ignored) {}
+                  }
+                  return ex;
               }
 
               private void pollVendor() {
-                  if (Math.abs(ApnaCallConfig.getShopLat(this)) < 1) {
+                  boolean staleShop = Math.abs(ApnaCallConfig.getShopLat(this)) < 1
+                      || ApnaCallConfig.getShopId(this).isEmpty()
+                      || (System.currentTimeMillis() - ApnaCallConfig.getShopFetchedAt(this) > 30_000L);
+                  if (staleShop) {
                       JSONObject me = ApnaCallConfig.fetchJsonObject(this, "/vendor/me", false);
                       if (me != null) {
-                          ApnaCallConfig.saveShopLoc(this, me.optDouble("lat", 0.0), me.optDouble("lng", 0.0), me.optString("shop_name", "Your Shop"));
+                          ApnaCallConfig.saveShopLoc(
+                              this,
+                              me.optString("id", ""),
+                              me.optDouble("lat", 0.0),
+                              me.optDouble("lng", 0.0),
+                              me.optString("shop_name", "Your Shop")
+                          );
                       }
                   }
                   JSONArray arr = ApnaCallConfig.fetchJsonArray(this, "/vendor/orders", false);
@@ -1823,15 +1972,53 @@ jobs:
                       if (o == null || !"placed".equalsIgnoreCase(o.optString("status", ""))) continue;
                       String id = o.optString("id", ""), key = "vo_" + id;
                       if (id.isEmpty() || ApnaCallConfig.isSkipped(this, key)) continue;
+                      OrderExtra ex = lookupOrderExtra(id, o);
+                      String orderVid = ex.vendorId;
+                      double sLat = ApnaCallConfig.getShopLat(this);
+                      double sLng = ApnaCallConfig.getShopLng(this);
+                      String sName = ApnaCallConfig.getShopName(this);
+                      // Always guarantee exact shop name & pin for THIS order (never stale previous login!)
+                      if (Math.abs(sLat) < 1 || (!orderVid.isEmpty() && !orderVid.equals(ApnaCallConfig.getShopId(this)))) {
+                          boolean resolved = false;
+                          if (!orderVid.isEmpty()) {
+                              JSONArray vr = ApnaCallConfig.fetchSupabaseArray(
+                                  this,
+                                  "vendors?id=eq." + orderVid + "&select=id,shop_name,lat,lng"
+                              );
+                              if (vr != null && vr.length() > 0) {
+                                  JSONObject v = vr.optJSONObject(0);
+                                  if (v != null && Math.abs(v.optDouble("lat", 0.0)) > 1) {
+                                      sLat = v.optDouble("lat", 0.0);
+                                      sLng = v.optDouble("lng", 0.0);
+                                      sName = v.optString("shop_name", "Your Shop");
+                                      ApnaCallConfig.saveShopLoc(this, orderVid, sLat, sLng, sName);
+                                      resolved = true;
+                                  }
+                              }
+                          }
+                          if (!resolved) {
+                              JSONObject me = ApnaCallConfig.fetchJsonObject(this, "/vendor/me", false);
+                              if (me != null && Math.abs(me.optDouble("lat", 0.0)) > 1) {
+                                  sLat = me.optDouble("lat", 0.0);
+                                  sLng = me.optDouble("lng", 0.0);
+                                  sName = me.optString("shop_name", "Your Shop");
+                                  ApnaCallConfig.saveShopLoc(this, me.optString("id", orderVid), sLat, sLng, sName);
+                              }
+                          }
+                      }
                       String shortId = "AB-" + id.substring(0, Math.min(6, id.length())).toUpperCase();
-                      String total = String.valueOf(Math.round(o.optDouble("total", 0)));
+                      String total = String.valueOf(Math.round(ex.total > 0 ? ex.total : o.optDouble("total", 0)));
                       String addr = o.optString("address", "Baghpat");
-                      double[] cc = lookupOrderCustCoords(id, o);
-                      String details = "👤 " + o.optString("customer_name", "Customer") + " · 📞 " + o.optString("customer_phone", "-")
-                          + "\n📍 " + addr
-                          + "\n💵 " + o.optString("payment_method", "COD").toUpperCase();
-                      IncomingCallService.startCall(this, key, id, "order", shortId + " · ₹" + total, "INCOMING SHOP ORDER", details, false,
-                          ApnaCallConfig.getShopLat(this), ApnaCallConfig.getShopLng(this), cc[0], cc[1], ApnaCallConfig.getShopName(this), addr);
+                      StringBuilder det = new StringBuilder();
+                      det.append("👤 ").append(o.optString("customer_name", "Customer"))
+                         .append(" · 📞 ").append(o.optString("customer_phone", "-"))
+                         .append("\n📍 ").append(addr)
+                         .append("\n💵 ").append(o.optString("payment_method", "COD").toUpperCase());
+                      if (!ex.itemsText.isEmpty()) {
+                          det.append("\n──────────────\n🛍️ Ordered Items:\n").append(ex.itemsText);
+                      }
+                      IncomingCallService.startCall(this, key, id, "order", shortId + " · ₹" + total, "INCOMING SHOP ORDER", det.toString(), false,
+                          sLat, sLng, ex.custLat, ex.custLng, sName, addr);
                       return;
                   }
               }
@@ -1844,11 +2031,12 @@ jobs:
                       if (o == null) continue;
                       String id = o.optString("id", ""), key = "do_" + id;
                       if (id.isEmpty() || ApnaCallConfig.isSkipped(this, key)) continue;
-                      if (cachedVendors == null || System.currentTimeMillis() - cachedVendorsAt > 300_000L) {
+                      OrderExtra ex = lookupOrderExtra(id, o);
+                      if (cachedVendors == null || System.currentTimeMillis() - cachedVendorsAt > 120_000L) {
                           JSONArray vs = ApnaCallConfig.fetchJsonArray(this, "/vendors", false);
                           if (vs != null) { cachedVendors = vs; cachedVendorsAt = System.currentTimeMillis(); }
                       }
-                      String vid = o.optString("vendor_id", "");
+                      String vid = !ex.vendorId.isEmpty() ? ex.vendorId : o.optString("vendor_id", "");
                       String shopName = "Shop", shopAddr = "Baghpat";
                       double sLat = 0.0, sLng = 0.0;
                       if (cachedVendors != null && !vid.isEmpty()) {
@@ -1863,15 +2051,30 @@ jobs:
                               }
                           }
                       }
-                      double[] cc = lookupOrderCustCoords(id, o);
+                      if (Math.abs(sLat) < 1 && !vid.isEmpty()) {
+                          JSONArray vr = ApnaCallConfig.fetchSupabaseArray(this, "vendors?id=eq." + vid + "&select=shop_name,address,lat,lng");
+                          if (vr != null && vr.length() > 0) {
+                              JSONObject v = vr.optJSONObject(0);
+                              if (v != null) {
+                                  shopName = v.optString("shop_name", shopName);
+                                  shopAddr = v.optString("address", shopAddr);
+                                  sLat = v.optDouble("lat", 0.0);
+                                  sLng = v.optDouble("lng", 0.0);
+                              }
+                          }
+                      }
                       String shortId = "AB-" + id.substring(0, Math.min(6, id.length())).toUpperCase();
                       int fee = o.optDouble("delivery_fee", 0) > 0 ? (int) Math.round(o.optDouble("delivery_fee", 30)) : 30;
                       String addr = o.optString("address", "Baghpat");
-                      String details = "🏪 " + shopName + " (" + shopAddr + ")"
-                          + "\n🏠 Drop: " + addr
-                          + "\n📦 " + shortId + " · Order ₹" + Math.round(o.optDouble("total", 0));
-                      IncomingCallService.startCall(this, key, id, "delivery", "₹" + fee + " Delivery Pay", "INCOMING DELIVERY", details, false,
-                          sLat, sLng, cc[0], cc[1], shopName, addr);
+                      StringBuilder det = new StringBuilder();
+                      det.append("🏪 ").append(shopName).append(" (").append(shopAddr).append(")")
+                         .append("\n🏠 Drop: ").append(addr)
+                         .append("\n📦 ").append(shortId).append(" · Order ₹").append(Math.round(ex.total > 0 ? ex.total : o.optDouble("total", 0)));
+                      if (!ex.itemsText.isEmpty()) {
+                          det.append("\n──────────────\n🛍️ Items:\n").append(ex.itemsText);
+                      }
+                      IncomingCallService.startCall(this, key, id, "delivery", "₹" + fee + " Delivery Pay", "INCOMING DELIVERY", det.toString(), false,
+                          sLat, sLng, ex.custLat, ex.custLng, shopName, addr);
                       return;
                   }
               }
