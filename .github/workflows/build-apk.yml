@@ -246,7 +246,7 @@ jobs:
                       && !p.getString("api", "").isEmpty();
               }
 
-              public static String getApi(Context ctx) { return prefs(ctx).getString("api", "https://apnabazar-api-1v1f.onrender.com"); }
+              public static String getApi(Context ctx) { return prefs(ctx).getString("api", "https://apnabazar-backend.vercel.app"); }
               public static String getSb(Context ctx) { return prefs(ctx).getString("sb", ""); }
               public static String getSbKey(Context ctx) { return prefs(ctx).getString("key", ""); }
               public static String getToken(Context ctx) { return prefs(ctx).getString("token", ""); }
