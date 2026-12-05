@@ -1463,7 +1463,14 @@ jobs:
                       center.addView(titleTv);
                   }
 
-                  ScrollView detailsScroll = new ScrollView(this);
+                  final int maxCardH = dp(showMap ? 158 : 220);
+                  ScrollView detailsScroll = new ScrollView(this) {
+                      @Override
+                      protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                          int capSpec = View.MeasureSpec.makeMeasureSpec(maxCardH, View.MeasureSpec.AT_MOST);
+                          super.onMeasure(widthMeasureSpec, capSpec);
+                      }
+                  };
                   GradientDrawable cardBg = new GradientDrawable();
                   cardBg.setCornerRadius(dp(16));
                   cardBg.setColor(Color.argb(145, 15, 23, 42));
@@ -1472,8 +1479,7 @@ jobs:
                   detailsScroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
                   LinearLayout.LayoutParams dsLp = new LinearLayout.LayoutParams(
                       LinearLayout.LayoutParams.MATCH_PARENT,
-                      showMap ? 0 : LinearLayout.LayoutParams.WRAP_CONTENT,
-                      showMap ? 1f : 0f
+                      LinearLayout.LayoutParams.WRAP_CONTENT
                   );
                   dsLp.topMargin = dp(10);
                   dsLp.bottomMargin = dp(4);
@@ -1869,10 +1875,40 @@ jobs:
 
               private JSONArray cachedVendors = null;
               private long cachedVendorsAt = 0;
+              private JSONArray cachedProducts = null;
+              private long cachedProductsAt = 0;
 
               private static class OrderExtra {
                   double custLat = 0.0, custLng = 0.0, total = 0.0;
                   String vendorId = "", itemsText = "";
+              }
+
+              private JSONArray extractJsonArrayField(JSONObject obj, String key) {
+                  if (obj == null || key == null) return null;
+                  JSONArray arr = obj.optJSONArray(key);
+                  if (arr != null && arr.length() > 0) return arr;
+                  String raw = obj.optString(key, "").trim();
+                  if (raw.startsWith("[")) {
+                      try { return new JSONArray(raw); } catch (Exception ignored) {}
+                  }
+                  return null;
+              }
+
+              private JSONObject findCachedProduct(String pid) {
+                  if (pid == null || pid.isEmpty()) return null;
+                  if (cachedProducts == null || System.currentTimeMillis() - cachedProductsAt > 600_000L) {
+                      JSONArray ps = ApnaCallConfig.fetchJsonArray(this, "/products", false);
+                      if (ps != null && ps.length() > 0) {
+                          cachedProducts = ps;
+                          cachedProductsAt = System.currentTimeMillis();
+                      }
+                  }
+                  if (cachedProducts == null) return null;
+                  for (int i = 0; i < cachedProducts.length(); i++) {
+                      JSONObject p = cachedProducts.optJSONObject(i);
+                      if (p != null && pid.equals(p.optString("id", ""))) return p;
+                  }
+                  return null;
               }
 
               private String formatItemsArray(JSONArray items) {
@@ -1890,6 +1926,14 @@ jobs:
                           if (prod != null) {
                               nm = prod.optString("name", "").trim();
                               if (unit.isEmpty()) unit = prod.optString("unit", "").trim();
+                          }
+                      }
+                      if (nm.isEmpty()) {
+                          String pid = it.optString("product_id", "").trim();
+                          JSONObject cp = findCachedProduct(pid);
+                          if (cp != null) {
+                              nm = cp.optString("name", "").trim();
+                              if (unit.isEmpty()) unit = cp.optString("unit", "").trim();
                           }
                       }
                       if (nm.isEmpty()) nm = "Item";
@@ -1911,8 +1955,8 @@ jobs:
                   ex.custLng = o.optDouble("customer_lng", 0.0);
                   ex.total = o.optDouble("total", 0.0);
                   ex.vendorId = o.optString("vendor_id", "").trim();
-                  JSONArray localItems = o.optJSONArray("items_snapshot");
-                  if (localItems == null || localItems.length() == 0) localItems = o.optJSONArray("items");
+                  JSONArray localItems = extractJsonArrayField(o, "items_snapshot");
+                  if (localItems == null || localItems.length() == 0) localItems = extractJsonArrayField(o, "items");
                   ex.itemsText = formatItemsArray(localItems);
                   try {
                       JSONArray rows = ApnaCallConfig.fetchSupabaseArray(
@@ -1928,7 +1972,7 @@ jobs:
                               if (rt > 0) ex.total = rt;
                               String rv = r.optString("vendor_id", "").trim();
                               if (!rv.isEmpty()) ex.vendorId = rv;
-                              JSONArray snap = r.optJSONArray("items_snapshot");
+                              JSONArray snap = extractJsonArrayField(r, "items_snapshot");
                               if (snap != null && snap.length() > 0) {
                                   String fmt = formatItemsArray(snap);
                                   if (!fmt.isEmpty()) ex.itemsText = fmt;
@@ -1940,9 +1984,19 @@ jobs:
                       try {
                           JSONArray ois = ApnaCallConfig.fetchSupabaseArray(
                               this,
-                              "order_items?order_id=eq." + orderId + "&select=qty,price,products(name,unit)"
+                              "order_items?order_id=eq." + orderId + "&select=product_id,qty,price"
                           );
                           String fmt = formatItemsArray(ois);
+                          if (!fmt.isEmpty()) ex.itemsText = fmt;
+                      } catch (Exception ignored) {}
+                  }
+                  if (ex.itemsText.isEmpty()) {
+                      try {
+                          JSONArray ois2 = ApnaCallConfig.fetchSupabaseArray(
+                              this,
+                              "order_items?order_id=eq." + orderId + "&select=qty,price,products(name,unit)"
+                          );
+                          String fmt = formatItemsArray(ois2);
                           if (!fmt.isEmpty()) ex.itemsText = fmt;
                       } catch (Exception ignored) {}
                   }
